@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.3.30](https://github.com/gbasin/pandora/compare/v0.3.29...v0.3.30) (2026-12-04)
+
+
+### Bug Fixes
+
+* **incus:** retry golden identity writes on ETag conflicts ([c17de18](https://github.com/gbasin/pandora/commit/c17de18aa3677d0b1929130434d0df697d02c673))
+* preserve rejected Boat result evidence ([7e60f28](https://github.com/gbasin/pandora/commit/7e60f28dc91ad1f5f2c7c2899f34ea10a6827557))
+* prevent Git attribute capture from deadlocking on macOS ([#286](https://github.com/gbasin/pandora/issues/286)) ([8824950](https://github.com/gbasin/pandora/commit/882495051f436d8d3f3cf5020d8c1cd99632b015))
+* report terminal Boat runs without a result ([67b09fc](https://github.com/gbasin/pandora/commit/67b09fc9620fdc1125d48ceba7a6113a88f56ec6))
+* report terminal Boat runs without a result ([4924797](https://github.com/gbasin/pandora/commit/492479751636dad98122858b3aa7521fe35e26b5))
+
 ## [0.3.29](https://github.com/gbasin/pandora/compare/v0.3.28...v0.3.29) (2026-11-19)
 
 
