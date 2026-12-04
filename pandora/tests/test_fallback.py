@@ -1498,6 +1498,35 @@ class Hints(DaemonCase):
                 self.assertEqual(result['outputs'], {'paths': ['out'], 'fetched': False,
                                                      'missing': [], 'skipped': cause})
 
+    def test_a_terminal_boat_attempt_without_a_result_does_not_fetch_artifacts(self):
+        config = self.repo / 'pandora.toml'
+        config.write_text(config.read_text().replace(
+            'id = "unit"', 'id = "unit"\noutputs = [{ kind = "artifacts", paths = ["out"] }]'))
+        cause = 'overflow-no-result'
+        generic = 'The Boat VM ended without delivering a result.'
+        for diagnostic, hint in (
+                (None, generic),
+                ({'reason': ['result-too-large']}, generic),
+                ({'reason': 'result-too-large'}, 'The Boat result archive exceeded the size limit.'),
+                ({'reason': 'result-archive-failed'}, 'The Boat VM could not archive the result.'),
+                ({'reason': 'result-upload-failed'}, 'The Boat VM could not upload the result.')):
+            with self.subTest(diagnostic=diagnostic):
+                remote = {'outcome': 'infra_failed', 'cli_exit': 70, 'observed_exit': None,
+                          'evidence': {'cause': cause, 'broker': {'terminal': True,
+                                       'result_ready': False, 'diagnostic': diagnostic}}}
+                with mock.patch.object(FakeWorker, 'follow', return_value=(remote, 0)), \
+                        mock.patch.object(FakeWorker, 'collect') as collect:
+                    answer = self.call(['pnpm', 'unit'])
+                collect.assert_not_called()
+                self.assertEqual(answer.exit, 70)
+                self.assertEqual(answer.err.rstrip().splitlines()[-1],
+                                 ('pandora: hint: ' + hint).encode())
+                result = self.result_of(answer.accepted['run'])
+                self.assertEqual(result['hint_rule'], cause)
+                self.assertIsNone(result['observed_exit'])
+                self.assertEqual(result['outputs'], {'paths': ['out'], 'fetched': False,
+                                                     'missing': [], 'skipped': cause})
+
     def test_an_oom_result_carries_the_engines_hint_to_the_caller(self):
         original = FakeWorker.follow
         FakeWorker.follow = lambda self, run_id, **k: (
