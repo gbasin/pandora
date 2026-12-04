@@ -2599,15 +2599,19 @@ class Daemon:
         broker = evidence.get('broker')
         broker = broker if isinstance(broker, dict) else {}
         dispatch_timeout = cause == 'overflow-dispatch-timeout'
-        overflow_without_result = (cause == 'overflow-no-result'
-                                   and broker.get('terminal') is True
-                                   and broker.get('result_ready') is False)
+        overflow_without_result = (
+            result['outcome'] in ('infra_failed', 'cancelled')
+            and broker.get('terminal') is True
+            and (cause == 'overflow-result-rejected'
+                 or (cause == 'overflow-no-result' and broker.get('result_ready') is False)))
         if dispatch_timeout or overflow_without_result:
             if result['outcome'] == 'infra_failed':
                 if dispatch_timeout:
                     result['hint'] = 'Timed out waiting for a Boat VM.'
                     if broker.get('dispatched') is False:
                         result['hint'] += ' No tests ran.'
+                elif cause == 'overflow-result-rejected':
+                    result['hint'] = 'The primary worker rejected the Boat result archive.'
                 else:
                     diagnostic = broker.get('diagnostic')
                     reason = diagnostic.get('reason') if isinstance(diagnostic, dict) else None

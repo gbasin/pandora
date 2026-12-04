@@ -274,6 +274,7 @@ class OverflowRouting(unittest.TestCase):
                 return self.state(terminal=inner.canceled,result_ready=True)
         result = overflow.supervise(self.paths.root,'r-original',broker=Fake(),sleep=lambda _:None)
         self.assertEqual(result['outcome'],'infra_failed')
+        self.assertEqual(result['evidence']['cause'], 'overflow-result-rejected')
         self.assertLess(calls.index('cancel'),calls.index('ack'))
         self.assertEqual(calls.count('result'),1)
         self.assertEqual(json.loads((self.attempt / 'overflow-failure.json').read_text()),

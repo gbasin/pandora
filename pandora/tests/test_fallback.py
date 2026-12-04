@@ -1502,18 +1502,22 @@ class Hints(DaemonCase):
         config = self.repo / 'pandora.toml'
         config.write_text(config.read_text().replace(
             'id = "unit"', 'id = "unit"\noutputs = [{ kind = "artifacts", paths = ["out"] }]'))
-        cause = 'overflow-no-result'
         generic = 'The Boat VM ended without delivering a result.'
-        for diagnostic, hint in (
+        cases = (
                 (None, generic),
                 ({'reason': ['result-too-large']}, generic),
                 ({'reason': 'result-too-large'}, 'The Boat result archive exceeded the size limit.'),
                 ({'reason': 'result-archive-failed'}, 'The Boat VM could not archive the result.'),
-                ({'reason': 'result-upload-failed'}, 'The Boat VM could not upload the result.')):
-            with self.subTest(diagnostic=diagnostic):
+                ({'reason': 'result-upload-failed'}, 'The Boat VM could not upload the result.'),
+        )
+        outcomes = [('overflow-no-result', False, diagnostic, hint) for diagnostic, hint in cases]
+        outcomes.append(('overflow-result-rejected', True, None,
+                         'The primary worker rejected the Boat result archive.'))
+        for cause, result_ready, diagnostic, hint in outcomes:
+            with self.subTest(cause=cause, diagnostic=diagnostic):
                 remote = {'outcome': 'infra_failed', 'cli_exit': 70, 'observed_exit': None,
                           'evidence': {'cause': cause, 'broker': {'terminal': True,
-                                       'result_ready': False, 'diagnostic': diagnostic}}}
+                                       'result_ready': result_ready, 'diagnostic': diagnostic}}}
                 with mock.patch.object(FakeWorker, 'follow', return_value=(remote, 0)), \
                         mock.patch.object(FakeWorker, 'collect') as collect:
                     answer = self.call(['pnpm', 'unit'])
@@ -1523,9 +1527,23 @@ class Hints(DaemonCase):
                                  ('pandora: hint: ' + hint).encode())
                 result = self.result_of(answer.accepted['run'])
                 self.assertEqual(result['hint_rule'], cause)
+                self.assertEqual(result['retry']['cause'], cause)
                 self.assertIsNone(result['observed_exit'])
                 self.assertEqual(result['outputs'], {'paths': ['out'], 'fetched': False,
                                                      'missing': [], 'skipped': cause})
+
+    def test_a_passing_boat_result_still_fetches_declared_artifacts(self):
+        config = self.repo / 'pandora.toml'
+        config.write_text(config.read_text().replace(
+            'id = "unit"', 'id = "unit"\noutputs = [{ kind = "artifacts", paths = ["out"] }]'))
+        remote = {'outcome': 'passed', 'cli_exit': 0, 'evidence': {'collected': {'out': 'present'}}}
+        outputs = {'paths': ['out'], 'present': ['out'], 'missing': [], 'fetched': True}
+        with mock.patch.object(FakeWorker, 'follow', return_value=(remote, 0)), \
+                mock.patch.object(FakeWorker, 'collect', return_value=outputs) as collect:
+            answer = self.call(['pnpm', 'unit'])
+        collect.assert_called_once()
+        self.assertEqual(answer.exit, 0)
+        self.assertEqual(self.result_of(answer.accepted['run'])['outputs'], outputs)
 
     def test_an_oom_result_carries_the_engines_hint_to_the_caller(self):
         original = FakeWorker.follow
