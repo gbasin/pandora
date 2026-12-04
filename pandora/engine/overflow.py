@@ -375,7 +375,8 @@ def supervise(root, run_id, *, broker=None, sleep=time.sleep):
                         evidence = {'cause': 'overflow-no-result', 'broker': state}
                         if failure.exists():
                             recorded = json.loads(failure.read_text())
-                            if recorded.get('cause') == 'overflow-dispatch-timeout':
+                            if recorded.get('cause') in (
+                                    'overflow-dispatch-timeout', 'overflow-result-rejected'):
                                 evidence['cause'] = recorded['cause']
                         durable_bytes(paths.attempt(run_id) / 'overflow-ack.pending',b'')
                         failed_result = runner.write_result(paths, ledger, run_id,

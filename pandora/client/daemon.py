@@ -2595,18 +2595,38 @@ class Daemon:
         """Bring outputs back, report what is missing, then exit as the run did."""
         worker = self.worker_for(repo)
         evidence = result.get('evidence') or {}
-        if evidence.get('cause') == 'overflow-dispatch-timeout':
+        cause = evidence.get('cause')
+        broker = evidence.get('broker')
+        broker = broker if isinstance(broker, dict) else {}
+        dispatch_timeout = cause == 'overflow-dispatch-timeout'
+        overflow_without_result = (
+            result['outcome'] in ('infra_failed', 'cancelled')
+            and broker.get('terminal') is True
+            and (cause == 'overflow-result-rejected'
+                 or (cause == 'overflow-no-result' and broker.get('result_ready') is False)))
+        if dispatch_timeout or overflow_without_result:
             if result['outcome'] == 'infra_failed':
-                result['hint'] = 'Timed out waiting for a Boat VM.'
-                if (evidence.get('broker') or {}).get('dispatched') is False:
-                    result['hint'] += ' No tests ran.'
-                result['hint_rule'] = evidence['cause']
-            # A timed-out relay never imports artifacts, even if dispatch raced
-            # the cancellation. There is no primary-side directory to fetch.
+                if dispatch_timeout:
+                    result['hint'] = 'Timed out waiting for a Boat VM.'
+                    if broker.get('dispatched') is False:
+                        result['hint'] += ' No tests ran.'
+                elif cause == 'overflow-result-rejected':
+                    result['hint'] = 'The primary worker rejected the Boat result archive.'
+                else:
+                    diagnostic = broker.get('diagnostic')
+                    reason = diagnostic.get('reason') if isinstance(diagnostic, dict) else None
+                    hints = {
+                        'result-too-large': 'The Boat result archive exceeded the size limit.',
+                        'result-archive-failed': 'The Boat VM could not archive the result.',
+                        'result-upload-failed': 'The Boat VM could not upload the result.',
+                    }
+                    result['hint'] = hints.get(reason if isinstance(reason, str) else None,
+                        'The Boat VM ended without delivering a result.')
+                result['hint_rule'] = cause
             collected = {'paths': [path for output in plan.get('outputs') or []
                                    if output.get('kind') == 'artifacts'
                                    for path in output['paths']],
-                         'fetched': False, 'missing': [], 'skipped': 'overflow-dispatch-timeout'}
+                         'fetched': False, 'missing': [], 'skipped': cause}
         else:
             try:
                 collected = worker.collect(

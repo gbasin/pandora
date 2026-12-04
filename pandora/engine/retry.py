@@ -65,6 +65,10 @@ CAUSES = {
                              'retry joins the same queue'),
     'overflow-dispatch-timeout': (False, 'the Boat dispatch wait expired, and a retry '
                                          'joins the same queue'),
+    'overflow-no-result': (False, 'the Boat VM may have finished the command without '
+                                  'delivering its result'),
+    'overflow-result-rejected': (False, 'the Boat result failed verification and '
+                                        'the command may already have run'),
     # The daemon's own, not the engine's: the worker stopped answering while the
     # run was going, so the run may still be executing, and a resubmission would
     # run it twice.
