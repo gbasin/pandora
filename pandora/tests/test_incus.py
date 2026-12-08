@@ -2,8 +2,9 @@
 
 The parts that are subprocesses are tested on the worker by `canary.py`.
 """
-import json
 from concurrent.futures import ThreadPoolExecutor
+import fcntl
+import json
 import subprocess
 import tempfile
 import threading
@@ -57,6 +58,114 @@ system_usec 16018286
 ==pids.current
 33
 '''
+
+
+class GoldenPreparation(unittest.TestCase):
+    def test_concurrent_cold_prepares_build_once_and_reuse_the_warm_snapshot(self):
+        barrier = threading.Barrier(2)
+        warm = threading.Event()
+        toolchain = Toolchain(source_id='shared')
+
+        with tempfile.TemporaryDirectory() as root:
+            drivers = [IncusDriver(root=root) for _ in range(2)]
+            def snapshot_observations():
+                barrier.wait(timeout=5)
+                yield False
+                while True:
+                    yield warm.is_set()
+
+            def make_warm(name, *args):
+                path = Path(root) / 'golden-locks' / 'pandora' / name
+                with path.open('r') as peer:
+                    with self.assertRaises(BlockingIOError):
+                        fcntl.flock(peer, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                warm.set()
+                return Golden(name=name, fingerprint=toolchain.fingerprint(), snapshot='warm')
+
+            build = unittest.mock.Mock(side_effect=make_warm)
+            for driver in drivers:
+                driver._build_golden = build
+                driver.warm = unittest.mock.Mock(side_effect=snapshot_observations())
+                driver.exists = lambda name: warm.is_set()
+                driver.remember_golden = unittest.mock.Mock()
+                driver.volume_bytes = lambda name: 0
+                driver.config_value = lambda name, key: ''
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                goldens = list(pool.map(lambda driver: driver.prepare(toolchain), drivers))
+
+        self.assertEqual([golden.reused for golden in goldens].count(True), 1)
+        build.assert_called_once()
+
+    def test_a_waiter_does_not_rebuild_after_the_concurrent_build_fails(self):
+        building, waiting = threading.Event(), threading.Event()
+        toolchain = Toolchain(source_id='shared')
+
+        def fail_build(*args):
+            building.set()
+            self.assertTrue(waiting.wait(timeout=5))
+            raise ExecutionFailed('bootstrap failed')
+
+        with tempfile.TemporaryDirectory() as root:
+            builder, waiter = (IncusDriver(root=root) for _ in range(2))
+            for driver in (builder, waiter):
+                driver.warm = lambda name, *, check=False: False
+                driver.exists = lambda name: building.is_set()
+                driver.incus = unittest.mock.Mock()
+            builder._build_golden = fail_build
+            waiter._build_golden = unittest.mock.Mock()
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                first = pool.submit(builder.prepare, toolchain)
+                self.assertTrue(building.wait(timeout=5))
+                second = pool.submit(waiter.prepare, toolchain, log=lambda line: waiting.set())
+                with self.assertRaisesRegex(ExecutionFailed, 'bootstrap failed'):
+                    first.result(timeout=5)
+                with self.assertRaisesRegex(incus_driver.PrepareFailed, 'did not warm'):
+                    second.result(timeout=5)
+            waiter.incus.assert_not_called()
+            waiter._build_golden.assert_not_called()
+
+            waiter.prepare(toolchain)
+            waiter.incus.assert_called_once_with(
+                'delete', '-f', waiter.golden_name(toolchain), check=False,
+            )
+            waiter._build_golden.assert_called_once()
+
+    def test_an_unreadable_existing_snapshot_list_never_triggers_deletion(self):
+        toolchain = Toolchain(source_id='shared')
+        with tempfile.TemporaryDirectory() as root:
+            driver = IncusDriver(root=root)
+            driver.exists = lambda name: True
+            driver.incus = unittest.mock.Mock(side_effect=[
+                (1, '', 'permission denied'), ExecutionFailed('permission denied'),
+            ])
+            with self.assertRaisesRegex(ExecutionFailed, 'permission denied'):
+                driver.prepare(toolchain)
+            command = ('snapshot', 'list', driver.golden_name(toolchain), '--format', 'csv')
+            self.assertEqual(driver.incus.call_args_list, [
+                unittest.mock.call(*command, check=False),
+                unittest.mock.call(*command, check=True),
+            ])
+
+    def test_pinned_launch_contention_does_not_delete_or_use_the_alias(self):
+        toolchain = Toolchain(pins=(('base_image', 'abc'),))
+        errors = (
+            'Error: Failed instance creation: Instance "golden-test" already exists',
+            'Error: Failed creating instance record: Instance is busy running a "create" operation',
+        )
+        with tempfile.TemporaryDirectory() as root:
+            driver = IncusDriver(root=root)
+            driver.exists = driver.warm = lambda name: False
+            for error in errors:
+                with self.subTest(error=error):
+                    driver.incus = unittest.mock.Mock(return_value=(1, '', error))
+                    with self.assertRaises(ExecutionFailed) as failure:
+                        driver.prepare(toolchain)
+                    self.assertIn(error, str(failure.exception))
+                    driver.incus.assert_called_once_with(
+                        'launch', 'images:abc', driver.golden_name(toolchain), '-p',
+                        driver.profile, timeout=900, check=False,
+                    )
 
 
 class GoldenIdentity(unittest.TestCase):

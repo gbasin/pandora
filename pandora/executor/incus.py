@@ -13,6 +13,7 @@ here depends on which of the two does the shipping.
 Everything a run needs lives under /pandora inside the instance.
 """
 from dataclasses import replace
+import fcntl
 import glob
 import json
 import os
@@ -37,6 +38,7 @@ LOOKUP_TIMEOUT = 30
 BUILT_FROM = 'user.pandora.built_from'
 GOLDEN_IDENTITY = 'user.pandora.golden_identity'
 ETAG_CONFLICT = re.compile(r"ETag does not match|ETag doesn't match: [0-9a-f]{64} vs [0-9a-f]{64}")
+CREATE_CONFLICT = re.compile(r'Instance "[^"]+" already exists|Instance is busy running a "create" operation')
 # The `memory.stat` fields a thrash verdict keeps, in bytes. `anon` against
 # `file` is what says whether the run's own processes filled the cgroup or its
 # file pages did (`file` includes `shmem`, which cannot be reclaimed without
@@ -161,9 +163,9 @@ class IncusDriver(Executor):
                 return value.strip()
         raise ExecutionFailed('incus image info %s printed no Fingerprint line' % alias)
 
-    def warm(self, name):
+    def warm(self, name, *, check=False):
         """True when `name` has the `warm` snapshot clones are taken from."""
-        rc, out, _ = self.incus('snapshot', 'list', name, '--format', 'csv', check=False)
+        rc, out, _ = self.incus('snapshot', 'list', name, '--format', 'csv', check=check)
         return rc == 0 and any(line.split(',')[0] == 'warm' for line in out.splitlines())
 
     def exists(self, name):
@@ -268,14 +270,30 @@ class IncusDriver(Executor):
         name = self.golden_name(toolchain)
         if not NAME.fullmatch(name):
             raise PrepareFailed('golden name %r is not an instance name' % name)
-        if self.exists(name):
-            if self.warm(name):
-                self.remember_golden(name, toolchain)
-                return Golden(name=name, fingerprint=toolchain.fingerprint(),
-                              snapshot='warm', reused=True, disk_bytes=self.volume_bytes(name),
-                              built_from=self.config_value(name, BUILT_FROM))
-            self.incus('delete', '-f', name, check=False)
+        if not self.warm(name):
+            locks = self.root / 'golden-locks' / self.project
+            locks.mkdir(parents=True, exist_ok=True)
+            with (locks / name).open('a') as lock:
+                waited = False
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    waited = True
+                    log('golden %s: waiting for another preparation' % name)
+                    fcntl.flock(lock, fcntl.LOCK_EX)
+                exists = self.exists(name)
+                if not (exists and self.warm(name, check=True)):
+                    if waited:
+                        raise PrepareFailed('Concurrent preparation did not warm %s' % name)
+                    if exists:
+                        self.incus('delete', '-f', name, check=False)
+                    return self._build_golden(name, toolchain, source, log)
+        self.remember_golden(name, toolchain)
+        return Golden(name=name, fingerprint=toolchain.fingerprint(),
+                      snapshot='warm', reused=True, disk_bytes=self.volume_bytes(name),
+                      built_from=self.config_value(name, BUILT_FROM))
 
+    def _build_golden(self, name, toolchain, source, log):
         marks, t0 = {}, time.monotonic()
         # A pinned toolchain launches the image *fingerprint*, not the alias:
         # `images:ubuntu/26.04` is whatever the image server published today,
@@ -292,6 +310,9 @@ class IncusDriver(Executor):
             rc, _, err = self.incus('launch', pinned, name, '-p', self.profile,
                                     timeout=900, check=False)
             if rc != 0:
+                if CREATE_CONFLICT.search(err):
+                    raise ExecutionFailed('incus launch %s failed (%d): %s'
+                                          % (name, rc, err.strip()[:600]))
                 # The image server drops old images, and a cached pin can be up
                 # to a week old. Building from the alias beats failing every
                 # cold build of this name until the cache expires; the name

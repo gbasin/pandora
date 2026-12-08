@@ -232,23 +232,26 @@ class Agreement(Scratch):
 class Launch(unittest.TestCase):
     def launched(self, base_image, pin):
         from pandora.executor.interface import Toolchain
-        driver = IncusDriver(root=tempfile.gettempdir())
         calls = []
 
         def incus(*args, **kw):
             calls.append(args)
-            raise RuntimeError('stop after launch')
-        driver.exists = lambda name: False
-        driver.incus = incus
-        with self.assertRaises(RuntimeError):
-            driver.prepare(Toolchain(base_image=base_image, pins=(('base_image', pin),)))
-        return calls[0][1]
+            return 0, '', ''
+
+        with tempfile.TemporaryDirectory() as root:
+            driver = IncusDriver(root=root)
+            driver.incus = incus
+            driver.exists = lambda name: False
+            driver.wait_ready = mock.Mock(side_effect=RuntimeError('stop after launch'))
+            with self.assertRaisesRegex(RuntimeError, 'stop after launch'):
+                driver.prepare(Toolchain(base_image=base_image, pins=(('base_image', pin),)))
+        return [args[1] for args in calls if args[0] == 'launch']
 
     def test_a_remote_alias_launches_by_remote_fingerprint(self):
-        self.assertEqual(self.launched('images:ubuntu/26.04', 'abc'), 'images:abc')
+        self.assertEqual(self.launched('images:ubuntu/26.04', 'abc'), ['images:abc'])
 
     def test_a_local_alias_launches_by_bare_fingerprint(self):
-        self.assertEqual(self.launched('ubuntu-local', 'abc'), 'abc')
+        self.assertEqual(self.launched('ubuntu-local', 'abc'), ['abc'])
 
     def test_no_incus_fails_the_lookup_at_once(self):
         driver = IncusDriver(root=tempfile.gettempdir())
