@@ -163,9 +163,9 @@ class IncusDriver(Executor):
                 return value.strip()
         raise ExecutionFailed('incus image info %s printed no Fingerprint line' % alias)
 
-    def warm(self, name):
+    def warm(self, name, *, check=False):
         """True when `name` has the `warm` snapshot clones are taken from."""
-        rc, out, _ = self.incus('snapshot', 'list', name, '--format', 'csv', check=False)
+        rc, out, _ = self.incus('snapshot', 'list', name, '--format', 'csv', check=check)
         return rc == 0 and any(line.split(',')[0] == 'warm' for line in out.splitlines())
 
     def exists(self, name):
@@ -274,8 +274,19 @@ class IncusDriver(Executor):
             locks = self.root / 'golden-locks' / self.project
             locks.mkdir(parents=True, exist_ok=True)
             with (locks / name).open('a') as lock:
-                fcntl.flock(lock, fcntl.LOCK_EX)
-                if not self.warm(name):
+                waited = False
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    waited = True
+                    log('golden %s: waiting for another preparation' % name)
+                    fcntl.flock(lock, fcntl.LOCK_EX)
+                exists = self.exists(name)
+                if not (exists and self.warm(name, check=True)):
+                    if waited:
+                        raise PrepareFailed('Concurrent preparation did not warm %s' % name)
+                    if exists:
+                        self.incus('delete', '-f', name, check=False)
                     return self._build_golden(name, toolchain, source, log)
         self.remember_golden(name, toolchain)
         return Golden(name=name, fingerprint=toolchain.fingerprint(),
@@ -283,8 +294,6 @@ class IncusDriver(Executor):
                       built_from=self.config_value(name, BUILT_FROM))
 
     def _build_golden(self, name, toolchain, source, log):
-        if self.exists(name):
-            self.incus('delete', '-f', name, check=False)
         marks, t0 = {}, time.monotonic()
         # A pinned toolchain launches the image *fingerprint*, not the alias:
         # `images:ubuntu/26.04` is whatever the image server published today,
