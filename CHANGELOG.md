@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.3.31](https://github.com/gbasin/pandora/compare/v0.3.30...v0.3.31) (2026-12-21)
+
+
+### Bug Fixes
+
+* accept `pandora status` as `pandora ps` ([#294](https://github.com/gbasin/pandora/issues/294)) ([cfe0fd6](https://github.com/gbasin/pandora/commit/cfe0fd6abf3924f4693526534e656a5b3b680d03))
+* answer the health poll's ledger counts from indexes ([#293](https://github.com/gbasin/pandora/issues/293)) ([66c74e2](https://github.com/gbasin/pandora/commit/66c74e2cc3f4829d4e7e4d0678887ee7bbad0000))
+* name `pandora logs` before PANDORA_OFF, and stop calling an idle pressure sample stale ([#296](https://github.com/gbasin/pandora/issues/296)) ([d3be538](https://github.com/gbasin/pandora/commit/d3be538981fe4b7e13daddd03e588fa89b7f712d))
+* **overflow:** count the Boat dispatch wait from the claim ([#289](https://github.com/gbasin/pandora/issues/289)) ([af019d0](https://github.com/gbasin/pandora/commit/af019d0748f52f360daa0713c4fac2e5ecef6035))
+* show no exit for a fell_back row in `pandora ps` ([#295](https://github.com/gbasin/pandora/issues/295)) ([33f94bf](https://github.com/gbasin/pandora/commit/33f94bf6b0472161f2af353e8e167db768ae859b))
+* try a known-down worker when the job cannot fall back ([#292](https://github.com/gbasin/pandora/issues/292)) ([445218f](https://github.com/gbasin/pandora/commit/445218fc80e0740d0a2a13633455031a70ede88d))
+
+
+### Documentation
+
+* **notes:** walk through an overflow hedge between OVH and Boat ([#290](https://github.com/gbasin/pandora/issues/290)) ([f49a6cc](https://github.com/gbasin/pandora/commit/f49a6cc2063102a5423ea64b717eb31bfd29378c))
+* say how to raise the worker's SSH session limits ([#297](https://github.com/gbasin/pandora/issues/297)) ([948c37f](https://github.com/gbasin/pandora/commit/948c37f34bb04ccf989fd76cf811de8ec60786b5))
+
 ## [0.3.30](https://github.com/gbasin/pandora/compare/v0.3.29...v0.3.30) (2026-12-08)
 
 
