@@ -22,7 +22,7 @@ TAG=$ALIAS-$REV
 I=(incus --project "$PROJECT")
 NAME=e2ebuild-$(date +%s)
 
-if "${I[@]}" image alias list --format csv | grep -q "^$TAG,"; then
+if grep -q "^$TAG," < <("${I[@]}" image alias list --format csv); then
   echo "build-image.sh: $TAG already exists; pointing $ALIAS at it"
 else
   trap '"${I[@]}" delete --force "$NAME" >/dev/null 2>&1 || true' EXIT
