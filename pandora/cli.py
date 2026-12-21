@@ -1098,7 +1098,10 @@ def main(argv=None):
     wait.add_argument('--max-wait', type=float, default=0)
     wait.set_defaults(func=cmd_wait)
 
-    ps = sub.add_parser('ps')
+    # `status` is what a caller who has not read the help types first (35 times
+    # in one session, 2026-12-21). It is `ps`, not a second command, so it is
+    # accepted and stays off the one-screen contract.
+    ps = sub.add_parser('ps', aliases=['status'])
     ps.add_argument('--limit', type=ps_limit, default=20,
                     help='recent completed runs (0–200, default 20); active runs always appear')
     ps.add_argument('--json', action='store_true')
