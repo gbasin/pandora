@@ -248,6 +248,8 @@ class Rules(unittest.TestCase):
                                              'reports/log.txt': 'present'}})
         self.assertIn('runner exited 3 without writing reports/junit.xml', hint)
         self.assertIn('PANDORA_OFF=1', hint)
+        # The output Pandora already holds is named before the unmanaged run.
+        self.assertLess(hint.index('pandora logs'), hint.index('PANDORA_OFF=1'))
 
     def test_a_killed_run_is_not_blamed_for_a_report_it_never_wrote(self):
         self.assertIsNone(rules.missing_report({'outcome': 'oom',

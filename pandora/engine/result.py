@@ -296,8 +296,10 @@ def missing_report(facts):
     """The runner exited and the thing a reader would read is not there.
 
     Not the same as zero failures, which is the reason the engine records
-    `missing` at all. The cure is a local run, because the reason the report was
-    not written is in the runner's own output and not in anything Pandora holds.
+    `missing` at all. The reason the report was not written is in the runner's
+    own output, so that is named first: `pandora logs` replays it and costs
+    nothing. A local run is the last resort it always was, and a repository may
+    forbid it outright.
     """
     if facts.get('outcome') in ('oom', 'timed_out', 'cancelled'):
         return None                      # it was killed; of course nothing was written
@@ -306,8 +308,9 @@ def missing_report(facts):
     if not missing:
         return None
     code = facts.get('observed_exit')
-    return ('runner exited %s without writing %s; run it locally with PANDORA_OFF=1 to '
-            'see why' % ('?' if code is None else code, ', '.join(missing[:3])))
+    return ('runner exited %s without writing %s; `pandora logs <id>` replays its output, '
+            'and if that does not say why, run it locally with PANDORA_OFF=1'
+            % ('?' if code is None else code, ', '.join(missing[:3])))
 
 
 def drifted(facts):

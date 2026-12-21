@@ -563,8 +563,12 @@ def cmd_ps(args):
     print(worker_line(worker, me))
     if pause.get('enabled'):
         age = pause.get('age_seconds')
+        # Pressure is sampled when a local job asks to be admitted, so an old
+        # sample means an idle local lane. `stale` read as a fault (2026-12-21).
         freshness = ('sample age unknown' if age is None else
-                     'sampled %gs ago%s' % (round(age, 1), '; stale' if pause.get('stale') else ''))
+                     'sampled %gs ago%s' % (round(age, 1),
+                                            '; resampled at the next local admission'
+                                            if pause.get('stale') else ''))
         if pause.get('paused'):
             print('local lane PAUSED: %s (max wait %gs; %s)'
                   % (pause.get('evidence'), pause.get('max_wait_seconds', 0), freshness))
