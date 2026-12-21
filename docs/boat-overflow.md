@@ -71,6 +71,12 @@ signature, then fsyncs files before publishing completion and acknowledging
 custody. Missing or invalid evidence never fabricates a pass. Cancel requests
 survive relay failure and are routed to the same durable lease.
 
+The client learns the destination from the engine's status row. It prints
+`pandora: the worker stayed full, so this run was sent to a Boat overflow VM`
+once on stderr, records `destination` in the run's `meta.json`, and
+`pandora stats` counts the runs sent to Boat and those that timed out before
+dispatch. A run on the primary worker records no destination.
+
 If the dispatch wait expires, Pandora reports a Boat VM timeout and exits 70.
 It skips artifact retrieval and says no tests ran only when the broker confirms
 the task was never dispatched.

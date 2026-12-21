@@ -165,6 +165,7 @@ def build(state, *, since=None, worker=None, pause=None, local=None, window=None
     # configuration bug, and nobody sees it unless it is counted.
     hints = {}
     queued, queue_timeouts = [], 0
+    overflow = {'runs': 0, 'dispatch_timeouts': 0}
     overrides = overrides_from((), passthrough)
     count = 0
     for meta, result in runs:
@@ -189,6 +190,10 @@ def build(state, *, since=None, worker=None, pause=None, local=None, window=None
         if ((result.get('evidence') or {}).get('cause') == 'queue-timeout'
                 or (meta.get('refusal') or {}).get('cause') == 'queue-timeout'):
             queue_timeouts += 1
+        if meta.get('destination') == 'boat':
+            overflow['runs'] += 1
+            if (result.get('evidence') or {}).get('cause') == 'overflow-dispatch-timeout':
+                overflow['dispatch_timeouts'] += 1
         if meta.get('reason', '').startswith('fallback:'):
             cause = meta['reason'].split(':', 1)[1]
             fallbacks[cause] = fallbacks.get(cause, 0) + 1
@@ -228,6 +233,9 @@ def build(state, *, since=None, worker=None, pause=None, local=None, window=None
         # Time in the worker's own queue (runs that waited there only), and the
         # runs that waited out their bound and ended `queue-timeout`, exit 70.
         'worker_queue': {'wait_seconds': spread(queued), 'timeouts': queue_timeouts},
+        # Remote runs the worker sent to a Boat overflow VM, and those of them
+        # the broker never dispatched (`overflow-dispatch-timeout`, exit 70).
+        'overflow': overflow,
         'execute_seconds': [dict({'job': job, 'lane': lane}, **spread(values))
                             for (job, lane), values in
                             sorted(executes.items(), key=lambda item: -sum(item[1]))],
@@ -376,6 +384,10 @@ def render(report):
         item = worker_queue['wait_seconds']
         lines.append('worker queue: p50 %.2fs  p95 %.2fs  (%d waited), %d queue-timeout(s)'
                      % (item['p50'], item['p95'], item['n'], worker_queue['timeouts']))
+    overflow = report.get('overflow') or {}
+    if overflow.get('runs'):
+        lines.append('Boat overflow: %d run(s), %d timed out before dispatch'
+                     % (overflow['runs'], overflow.get('dispatch_timeouts') or 0))
     if report['execute_seconds']:
         lines.append('')
         lines.append('%-22s %-6s %8s %8s %6s' % ('execute', 'lane', 'p50 s', 'p95 s', 'runs'))

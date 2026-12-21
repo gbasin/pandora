@@ -106,6 +106,20 @@ class Build(unittest.TestCase):
         self.assertEqual(report['oom'], 1)
         self.assertEqual(report['drift'], {'warned': 1, 'failed': 1})
 
+    def test_boat_overflow_runs_and_dispatch_timeouts_are_counted(self):
+        self.assertEqual(stats.build(self.state.root)['overflow'],
+                         {'runs': 0, 'dispatch_timeouts': 0})
+        for run_id, evidence in (('r1', {}), ('r2', {'cause': 'overflow-dispatch-timeout'})):
+            folder = self.state.root / 'runs' / run_id
+            meta = json.loads((folder / 'meta.json').read_text())
+            meta['destination'] = 'boat'
+            (folder / 'meta.json').write_text(json.dumps(meta))
+            result = json.loads((folder / 'result.json').read_text())
+            result['evidence'] = evidence
+            (folder / 'result.json').write_text(json.dumps(result))
+        self.assertEqual(stats.build(self.state.root)['overflow'],
+                         {'runs': 2, 'dispatch_timeouts': 1})
+
     def test_passthrough_is_grouped_and_worst_first(self):
         report = stats.build(self.state.root)
         rows = report['passthrough']
@@ -190,6 +204,13 @@ class Render(unittest.TestCase):
         self.assertIn('pre-accept wait', text)
         self.assertIn('remote p50   3.00s', text)
         self.assertIn('worker: not polled', text)
+
+    def test_boat_overflow_line_appears_only_when_a_run_overflowed(self):
+        self.assertNotIn('Boat overflow', stats.render(self.report()))
+        self.assertNotIn('Boat overflow', stats.render(self.report(
+            overflow={'runs': 0, 'dispatch_timeouts': 0})))
+        self.assertIn('Boat overflow: 9 run(s), 2 timed out before dispatch',
+                      stats.render(self.report(overflow={'runs': 9, 'dispatch_timeouts': 2})))
 
     def test_flags_appear_only_when_nonzero(self):
         quiet = stats.render(self.report())

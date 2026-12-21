@@ -199,6 +199,9 @@ class Run:
         self.state = 'queued'
         self.remote = None
         self.lane = 'remote'
+        # 'boat' once the engine reports that this remote run left the worker
+        # for a Boat overflow VM; None for a run on the worker or on this Mac.
+        self.destination = None
         # Why this run is in the lane it is in. Empty for the ordinary case;
         # `fallback:<cause>` when a remote submission did not proceed, because a
         # receipt that says `lane: local` and nothing else cannot be told apart
@@ -277,7 +280,8 @@ class Run:
                    'argv': self.request.get('argv'), 'cwd': self.request.get('cwd'),
                    'worktree': self.worktree(),
                    'remote': self.remote, 'repo': self.request.get('repo'),
-                   'lane': self.lane, 'reason': self.reason, 'job': self.request.get('job'),
+                   'lane': self.lane, 'destination': self.destination,
+                   'reason': self.reason, 'job': self.request.get('job'),
                    'started': self.started, 'accepted': self.accepted,
                    'queue_ms': (None if self.accepted is None
                                 else int((self.accepted - self.started) * 1000)),
@@ -897,6 +901,7 @@ class Daemon:
         """
         run = Run(self.state, payload['id'], payload, on_save=self.saved)
         run.lane = payload.get('lane') or 'remote'
+        run.destination = payload.get('destination')
         run.remote = payload.get('remote')
         run.accepted = payload.get('accepted')
         run.started = payload.get('started') or run.started
@@ -2505,6 +2510,13 @@ class Daemon:
         phase = row.get('state')
         if phase and phase != run.phase:
             run.phase = phase
+        destination = row.get('destination')
+        if destination == 'boat' and run.destination is None:
+            # Said once and saved, so a run on a Boat VM is not mistaken for
+            # one on the worker in the caller's output, `ps` or `stats`.
+            run.destination = destination
+            run.note('the worker stayed full, so this run was sent to a Boat overflow VM')
+            run.save()
 
     # -- one retry, remote to remote ---------------------------------------
 
@@ -2817,6 +2829,7 @@ class Daemon:
         run.exit_code = payload.get('exit_code')
         run.remote = payload.get('remote')
         run.lane = payload.get('lane') or 'remote'
+        run.destination = payload.get('destination')
         run.accepted = payload.get('accepted')
         run.phase = payload.get('phase')
         if run.state not in ('queued', 'running'):
