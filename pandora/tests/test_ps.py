@@ -61,6 +61,14 @@ class StatusRequests(DaemonCase):
         return capture(cli.main, ['--state', str(self.state), '--config',
                                   str(self.root / 'config.toml'), 'ps', *args])
 
+    def test_status_is_accepted_as_ps(self):
+        code, out, err = capture(cli.main, ['--state', str(self.state), '--config',
+                                            str(self.root / 'config.toml'), 'status', '--json'])
+        self.assertEqual(code, 0, err)
+        answer, same = json.loads(out), json.loads(self.ps('--json')[1])
+        self.assertEqual(answer['daemon'], {'responding': True})
+        self.assertEqual(answer['runs'], same['runs'])
+
     def test_concurrent_status_does_not_wait_for_or_multiply_a_stalled_probe(self):
         entered, release = threading.Event(), threading.Event()
 
