@@ -189,6 +189,14 @@ class Verbs(DaemonCase):
             row = json.loads(out)
             self.assertEqual((row['id'], row['state']), (run_id, expected))
 
+    def test_ps_shows_no_exit_for_a_row_that_fell_back(self):
+        # Its stored 70 sat beside the local run's 0 and was counted as a failure.
+        self.assertEqual(cli.exit_word({'state': 'fell_back', 'exit_code': 70,
+                                        'fell_back_to': 'l1'}), '-')
+        self.assertEqual(cli.exit_word({'state': 'refused', 'exit_code': 70}), 70)
+        self.assertEqual(cli.exit_word({'state': 'running', 'exit_code': None}), '-')
+        self.assertEqual(cli.exit_word({'state': 'passed', 'exit_code': 0}), 0)
+
     def test_a_row_that_fell_back_points_at_the_local_run(self):
         directory = self.state / 'runs' / 'f1'
         directory.mkdir(parents=True)
