@@ -1687,11 +1687,25 @@ class Daemon:
         # 10 s of the 12.2 s the slice measured -- to rediscover the same fact.
         # The decision is identical to `worker-unreachable`; only the price of
         # reaching it differs, and the cause name records which one this was.
+        #
+        # The shortcut is taken only when it ends in a local run. A health poll
+        # can time out against a worker that is merely slow (395 times in three
+        # days, 2026-12-19 to -21), and for a job whose fallback is a refusal
+        # the saved timeout buys nothing: it turns one wrong reading into an
+        # exit 70 for every large or write-back job until the next poll. Those
+        # jobs try the worker, which is the only place they can run, and the
+        # submission's own failure is then the evidence the refusal names.
         if self.health.known_down():
-            self.fall_back(conn, reader, request, repo, job, plan, worktree, 'worker-down',
-                           self.health.state().get('reason') or 'the last health poll failed',
-                           checked, origin=run)
-            return
+            if self.draining or self.stopping.is_set() or self.fallback_verdict(
+                    request, job, plan, 'worker-down')['action'] == 'local':
+                self.fall_back(conn, reader, request, repo, job, plan, worktree, 'worker-down',
+                               self.health.state().get('reason')
+                               or 'the last health poll failed',
+                               checked, origin=run)
+                return
+            # About to learn first-hand whether the reading holds; ask the
+            # health call the same question now rather than at the next tick.
+            self.health.recheck()
         # Every way a submission can fail to proceed, through one door. Each of
         # them is provably non-executing -- that is what earns the fallback --
         # and each of them is decided by the same policy rather than by whatever
@@ -2158,6 +2172,33 @@ class Daemon:
 
     # -- the one fallback path ---------------------------------------------
 
+    @staticmethod
+    def fallback_verdict(request, job, plan, cause):
+        """What a submission that fails with `cause` would come to: `local` or `refuse`.
+
+        The one decision `fall_back` acts on, askable before anything has
+        failed. A refusal carries the error `code` the caller is sent.
+        """
+        # Whether an explicit PANDORA_WHERE=local could take this job: what the
+        # refusal steers to instead of an unmanaged PANDORA_OFF run. A
+        # write-back job has no lane here at all, so its only next step is the
+        # worker it was meant for.
+        local_lane = placement.why_not_local(job, plan) is None
+        writeback = placement.writes_back(plan)
+        if (request.get('placement') or {}).get('override') == 'remote':
+            # The caller said where. Running it here instead would be the one
+            # answer they ruled out, so the fallback lane is not consulted.
+            step = (policy.WORKER_STEP if writeback
+                    else policy.QUEUE_STEP if local_lane else 'Retry.')
+            return {'action': 'refuse', 'code': 'placement-unavailable',
+                    'reason': '--remote was asked for, so this is not run on this Mac. %s'
+                              % step}
+        verdict = policy.decide(cause=cause, size=plan['size'], writeback=writeback,
+                                declared=job['fallback'],
+                                notice=(job['fallback'] or {}).get('notice'),
+                                local_lane=local_lane)
+        return dict(verdict, code='fallback-refused')
+
     def fall_back(self, conn, reader, request, repo, job, plan, worktree, cause, detail,
                   checked=None, origin=None):
         """A remote submission did not proceed. Decide once, then admit or refuse.
@@ -2197,26 +2238,9 @@ class Daemon:
             # hand the job to a local lane that is going down with it.
             refuse('the daemon is stopping; nothing ran. Re-run it.', 'daemon-stopping')
             return
-        # Whether an explicit PANDORA_WHERE=local could take this job: what the
-        # refusal steers to instead of an unmanaged PANDORA_OFF run. A
-        # write-back job has no lane here at all, so its only next step is the
-        # worker it was meant for.
-        local_lane = placement.why_not_local(job, plan) is None
-        writeback = placement.writes_back(plan)
-        if (request.get('placement') or {}).get('override') == 'remote':
-            # The caller said where. Running it here instead would be the one
-            # answer they ruled out, so the fallback lane is not consulted.
-            step = (policy.WORKER_STEP if writeback
-                    else policy.QUEUE_STEP if local_lane else 'Retry.')
-            refuse('%s (%s): --remote was asked for, so this is not run on '
-                   'this Mac. %s' % (cause, detail, step), 'placement-unavailable')
-            return
-        verdict = policy.decide(cause=cause, size=plan['size'], writeback=writeback,
-                                declared=job['fallback'],
-                                notice=(job['fallback'] or {}).get('notice'),
-                                local_lane=local_lane)
+        verdict = self.fallback_verdict(request, job, plan, cause)
         if verdict['action'] == 'refuse':
-            refuse('%s (%s): %s' % (cause, detail, verdict['reason']), 'fallback-refused')
+            refuse('%s (%s): %s' % (cause, detail, verdict['reason']), verdict['code'])
             return
         log('run %s falls back to the local lane: %s: %s'
             % (origin.id if origin is not None else '-', cause, detail))
