@@ -506,6 +506,34 @@ Where the name shows:
 * `pandora stats` names this client on its first line and lists every client the
   worker has seen, with runs and live runs.
 
+## SSH session limits
+
+Each client sends all its worker calls through one SSH connection. Every call
+is one session on that connection, and each run in progress makes several calls
+a second. The OpenSSH defaults are `MaxSessions 10` and `MaxStartups 10:30:100`.
+A client with many concurrent runs can pass the first limit. The call then fails
+with `Session open refused by peer`, and SSH opens a new connection, which the
+second limit can drop.
+
+`provision` does not change the SSH server. Raise the limits by hand:
+
+1. Log in to the worker as an administrator. Keep this session open until
+   step 5 passes.
+2. Create `/etc/ssh/sshd_config.d/pandora.conf` with these two lines:
+
+   ```
+   MaxSessions 64
+   MaxStartups 64:30:128
+   ```
+
+3. Run `sudo sshd -t`. Continue only if it prints nothing.
+4. Run `sudo systemctl reload ssh`.
+5. Open a second SSH session to the worker. If it fails, remove the file and
+   reload again from the first session.
+
+The values are estimates, not measurements. Use a `MaxSessions` value above the
+largest number of concurrent runs you expect from one client.
+
 ## Maintenance
 
 Finished attempt directories have separate retention from golden images. Use
