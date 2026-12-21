@@ -221,6 +221,11 @@ runs here. `decide()` in `pandora/client/fallback.py` answers for every cause
 the daemon sees. The two `daemon-unreachable` rows are the shim's (`no_daemon`
 in `pandora/client/shim.py`).
 
+A `worker-down` reading skips the submission only when the job then runs in the
+local lane. A job that would be refused instead (`large`, `xlarge`, `--update`,
+`--remote`) is still submitted, because a health poll can time out against a
+worker that is up. If that submission fails, the refusal names its cause.
+
 | Cause | `small` / `medium` | `large` / `xlarge` | with `--update` |
 |---|---|---|---|
 | `worker-down` (known from the health poll), `worker-unreachable`, `snapshot-failed`, `transfer-failed`, `engine-error` (any other worker refusal, such as the disk floor) | local lane | refuse, 70 | refuse, 70 |
