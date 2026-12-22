@@ -167,6 +167,11 @@ class Ledger:
                         'ON attempts(state, outcome)')
         self.db.execute('CREATE INDEX IF NOT EXISTS attempts_client '
                         'ON attempts(role, client)')
+        # `recent`, behind `pandora stats` and the engine's `ps`: the newest N
+        # rows. Without an index on `created` it read and sorted the whole
+        # ledger to return 200 rows, and `stats` outran its 60 s timeout on
+        # the worker (2026-12-22). With it the read stops after N rows.
+        self.db.execute('CREATE INDEX IF NOT EXISTS attempts_created ON attempts(created)')
         self.db.executescript('''
             CREATE TABLE IF NOT EXISTS overflow_settlements(run_id TEXT PRIMARY KEY);
             CREATE TRIGGER IF NOT EXISTS overflow_requires_settlement
