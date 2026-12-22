@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.3.32](https://github.com/gbasin/pandora/compare/v0.3.31...v0.3.32) (2026-12-22)
+
+
+### Features
+
+* **client:** say when a run was sent to a Boat overflow VM ([#291](https://github.com/gbasin/pandora/issues/291)) ([741295c](https://github.com/gbasin/pandora/commit/741295c73a6cce15f3e071459f34545bdeb61759))
+
+
+### Bug Fixes
+
+* read the ledger's newest rows through an index ([#300](https://github.com/gbasin/pandora/issues/300)) ([6c6a2bd](https://github.com/gbasin/pandora/commit/6c6a2bdcb97067e41fee8349562057e8b21b904e))
+
 ## [0.3.31](https://github.com/gbasin/pandora/compare/v0.3.30...v0.3.31) (2026-12-21)
 
 
