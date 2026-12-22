@@ -415,6 +415,18 @@ class ReceiptsAndChildren(unittest.TestCase):
             self.assertIn('COVERING INDEX', plan, sql)
             self.assertNotIn('SCAN attempts /', plan + ' /', sql)
 
+    def test_the_newest_rows_are_read_in_order_not_sorted_out_of_the_table(self):
+        # `stats` asks for the newest 200 rows. Sorting 69,000 to find them took
+        # the worker past the client's 60 s timeout (2026-12-22).
+        asked = []
+        self.ledger.db.set_trace_callback(asked.append)
+        self.ledger.recent(limit=200)
+        self.ledger.db.set_trace_callback(None)
+        plan = ' / '.join(row['detail'] for row in self.ledger.db.execute(
+            'EXPLAIN QUERY PLAN ' + asked[-1]))
+        self.assertIn('USING INDEX attempts_created', plan)
+        self.assertNotIn('TEMP B-TREE', plan)
+
     def test_live_counts_by_client(self):
         claim(self.ledger, request_id='a:suite', run_id='ra', client=ALICE)
         claim(self.ledger, request_id='b:suite', run_id='rb', client=BOB, input_id='input-b')
