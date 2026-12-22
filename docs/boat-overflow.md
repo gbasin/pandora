@@ -72,6 +72,12 @@ signature, then fsyncs files before publishing completion and acknowledging
 custody. Missing or invalid evidence never fabricates a pass. Cancel requests
 survive relay failure and are routed to the same durable lease.
 
+The client learns the destination from the engine's status row. It prints
+`pandora: the worker stayed full, so this run was sent to a Boat overflow VM`
+once on stderr, records `destination` in the run's `meta.json`, and
+`pandora stats` counts the runs sent to Boat and those that timed out before
+dispatch. A run on the primary worker records no destination.
+
 `dispatch_seconds` is how long a claimed attempt waits for the broker to
 dispatch it, counted from the claim. The default is 300 and the maximum is
 1800. The wait is frozen with the claim, like the rest of the policy. It does

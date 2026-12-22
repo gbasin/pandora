@@ -208,7 +208,15 @@ def main():
         options = dict(small=args.small, large=args.large, kib=args.payload_kib, epoch=epoch)
         before = exercise(baseline, home / 'before', **options)
         after = exercise(ROOT, home / 'after', **options)
-    equal = before['reports'] == after['reports']
+    # The baseline is a fixed old revision, so an aggregate added since cannot
+    # be compared with it. Every key the baseline reports must still be there
+    # and equal; keys the candidate adds are listed in the evidence, unchecked.
+    added = sorted({key for name, report in after['reports'].items()
+                    for key in report if key not in before['reports'].get(name, {})})
+    equal = (before['reports'].keys() == after['reports'].keys()
+             and all(key in after['reports'][name] and after['reports'][name][key] == value
+                     for name, report in before['reports'].items()
+                     for key, value in report.items()))
     def growth(run):
         return run['samples']['large_warm']['traced_bytes'] - run['samples']['empty']['traced_bytes']
     old, new = growth(before), growth(after)
@@ -225,10 +233,12 @@ def main():
                 'candidate_diff_sha256': hashlib.sha256(subprocess.check_output(
                     ['git', 'diff', 'HEAD'], cwd=ROOT)).hexdigest(),
                 'python': sys.version, 'platform': platform.platform(),
-                'workload': options, 'checks': checks, 'before': before, 'after': after}
+                'workload': options, 'checks': checks,
+                'keys_added_since_baseline': added, 'before': before, 'after': after}
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(evidence, indent=2) + '\n')
-    print(json.dumps({'checks': checks, 'baseline_growth_mib': old / MIB,
+    print(json.dumps({'checks': checks, 'keys_added_since_baseline': added,
+                      'baseline_growth_mib': old / MIB,
                       'candidate_growth_mib': new / MIB, 'evidence': str(args.output)}, indent=2))
     if not all(checks.values()):
         raise SystemExit(1)

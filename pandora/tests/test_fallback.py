@@ -1505,6 +1505,29 @@ class WorkerKnownDown(DaemonCase):
 class Hints(DaemonCase):
     """The last line a caller sees names the next action, and only from evidence."""
 
+    def test_a_run_sent_to_a_boat_vm_says_so_once_and_records_it(self):
+        def follow(worker, run_id, *, on_status=None, **kwargs):
+            for state in ('admitted', 'running', 'finished'):
+                on_status({'ok': True, 'state': state, 'destination': 'boat'})
+            return {'outcome': 'passed', 'cli_exit': 0}, 0
+        with mock.patch.object(FakeWorker, 'follow', follow):
+            answer = self.call(['pnpm', 'unit'])
+        self.assertEqual(answer.exit, 0)
+        line = b'pandora: the worker stayed full, so this run was sent to a Boat overflow VM'
+        self.assertEqual(answer.err.count(line), 1)
+        meta = json.loads((self.state / 'runs' / answer.accepted['run'] / 'meta.json').read_text())
+        self.assertEqual(meta['destination'], 'boat')
+
+    def test_a_run_on_the_worker_records_no_destination(self):
+        def follow(worker, run_id, *, on_status=None, **kwargs):
+            on_status({'ok': True, 'state': 'running', 'destination': None})
+            return {'outcome': 'passed', 'cli_exit': 0}, 0
+        with mock.patch.object(FakeWorker, 'follow', follow):
+            answer = self.call(['pnpm', 'unit'])
+        self.assertNotIn(b'Boat', answer.err)
+        meta = json.loads((self.state / 'runs' / answer.accepted['run'] / 'meta.json').read_text())
+        self.assertIsNone(meta['destination'])
+
     def test_a_boat_dispatch_timeout_reports_evidence_and_skips_artifact_fetch(self):
         config = self.repo / 'pandora.toml'
         config.write_text(config.read_text().replace(
