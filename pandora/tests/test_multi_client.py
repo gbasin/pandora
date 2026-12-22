@@ -399,6 +399,22 @@ class ReceiptsAndChildren(unittest.TestCase):
         self.assertEqual(answer['removed'], ['ra'])
         self.assertTrue(self.paths.attempt('rb').is_dir())
 
+    def test_the_health_polls_counts_never_read_the_table(self):
+        # Each count read every row, payloads included, of a ledger that keeps
+        # every finished run: 38 s on the worker at 69,000 runs, against a 20 s
+        # poll timeout (2026-12-21). A covering index answers without the table.
+        asked = []
+        self.ledger.db.set_trace_callback(asked.append)
+        self.ledger.counts()
+        self.ledger.by_client()
+        self.ledger.db.set_trace_callback(None)
+        self.assertEqual(len(asked), 2)
+        for sql in asked:
+            plan = ' / '.join(row['detail'] for row in
+                              self.ledger.db.execute('EXPLAIN QUERY PLAN ' + sql))
+            self.assertIn('COVERING INDEX', plan, sql)
+            self.assertNotIn('SCAN attempts /', plan + ' /', sql)
+
     def test_live_counts_by_client(self):
         claim(self.ledger, request_id='a:suite', run_id='ra', client=ALICE)
         claim(self.ledger, request_id='b:suite', run_id='rb', client=BOB, input_id='input-b')

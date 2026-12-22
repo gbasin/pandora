@@ -258,6 +258,82 @@ class OverflowRouting(unittest.TestCase):
         self.assertIs(result['evidence']['broker']['dispatched'], False)
         self.assertEqual(calls, ['', 'cancel', '', 'ack'])
 
+    def test_dispatch_wait_runs_from_the_claim_not_the_queue_bound(self):
+        # Claimed 10 s before the OVH queue bound (600) ends. The broker needs
+        # 200 s to dispatch: the attempt waits for it instead of ending at 600.
+        self.assertTrue(overflow.claim_if_eligible(
+            self.paths, self.ledger, self.ledger.get('r-original'), now=590))
+        self.assertEqual(overflow.dispatch_deadline(
+            self.ledger.get('r-original'), self.policy), 890)
+        clock = [590.0]
+        raw = self.blob()
+        calls = []
+
+        class Fake:
+            def call(inner, run_id, action='', **kwargs):
+                calls.append(action)
+                if action == 'result':
+                    return raw
+                if action == 'ack':
+                    return b'{}'
+                if action == 'log':
+                    return b''
+                if action:
+                    self.fail('unexpected broker action: ' + action)
+                if clock[0] < 790:
+                    return self.state(phase='waiting', terminal=False,
+                                      result_ready=False, dispatched=False)
+                return self.state(phase='finished', terminal=True, result_ready=True,
+                                  dispatched=True)
+
+        def sleep(seconds):
+            clock[0] += 50
+
+        with patch.object(overflow.time, 'time', lambda: clock[0]):
+            result = overflow.supervise(self.paths.root, 'r-original', broker=Fake(),
+                                        sleep=sleep)
+        self.assertEqual(result['outcome'], 'passed')
+        self.assertNotIn('cancel', calls)
+        self.assertGreater(clock[0], 600)
+
+    def test_dispatch_wait_is_pinned_with_the_claim_and_expires(self):
+        (self.paths.root / 'overflow.toml').write_text(
+            (self.paths.root / 'overflow.toml').read_text() + 'dispatch_seconds = 40\n')
+        self.claim()
+        (self.paths.root / 'overflow.toml').write_text(
+            (self.paths.root / 'overflow.toml').read_text().replace('= 40', '= 900'))
+        policy = json.loads((self.attempt / 'overflow-policy.json').read_text())
+        self.assertEqual(overflow.dispatch_deadline(self.ledger.get('r-original'), policy), 160)
+        clock = [150.0]
+
+        class Fake:
+            canceled = False
+
+            def call(inner, run_id, action='', **kwargs):
+                if action == 'cancel':
+                    inner.canceled = True
+                return (b'{}' if action else self.state(
+                    phase='canceled' if inner.canceled else 'waiting',
+                    terminal=inner.canceled, result_ready=False, dispatched=False))
+
+        def sleep(seconds):
+            clock[0] += 5
+
+        with patch.object(overflow.time, 'time', lambda: clock[0]):
+            result = overflow.supervise(self.paths.root, 'r-original', broker=Fake(),
+                                        sleep=sleep)
+        self.assertEqual(result['evidence']['cause'], 'overflow-dispatch-timeout')
+        self.assertEqual(clock[0], 160)
+
+    def test_invalid_dispatch_wait_is_refused(self):
+        base = (self.paths.root / 'overflow.toml').read_text()
+        for value in ('0', '1801', '"300"', 'true', '2.5'):
+            with self.subTest(value=value):
+                (self.paths.root / 'overflow.toml').write_text(
+                    base + 'dispatch_seconds = %s\n' % value)
+                with self.assertRaises(ValueError):
+                    overflow.config(self.paths)
+
     def test_malformed_result_fences_before_terminal_settlement(self):
         self.claim();calls = []
         raw = packed({'result.json':b'[]'})

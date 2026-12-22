@@ -233,13 +233,25 @@ class RemoteOverride(PlacementCase):
         self.assertNotIn('PANDORA_WHERE=local', answer.error['msg'])
         self.assertFalse(self.marker.exists())
 
-    def test_a_worker_known_down_is_the_same_error_without_submitting(self):
+    def test_a_worker_known_down_is_the_same_error_once_the_submission_fails(self):
+        # --remote can only run on the worker, so a `down` reading does not
+        # refuse it unasked: the poll can time out against a worker that is up.
         FakeWorker.health_raises = WorkerUnreachable('gone')
         self.daemon.health.poll()
         self.daemon.health.poll()
+        FakeWorker.raises = WorkerUnreachable('no route to host')
         answer = self.place(['pnpm', 'node'], 'remote')
         self.assertEqual((answer.error['code'], answer.exit), ('placement-unavailable', 70))
-        self.assertEqual(RecordingWorker.plans, [])
+        self.assertIn('worker-unreachable (no route to host)', answer.error['msg'])
+        self.assertFalse(self.marker.exists())
+
+    def test_a_worker_wrongly_known_down_still_takes_a_remote_override(self):
+        FakeWorker.health_raises = WorkerUnreachable('timeout: no output within 20 s')
+        self.daemon.health.poll()
+        self.daemon.health.poll()
+        answer = self.place(['pnpm', 'node'], 'remote')
+        self.assertEqual(answer.exit, 0, answer.error)
+        self.assertEqual(len(RecordingWorker.plans), 1)
         self.assertFalse(self.marker.exists())
 
     def test_remote_on_a_remote_job_moves_nothing_and_still_never_falls_back(self):

@@ -563,8 +563,12 @@ def cmd_ps(args):
     print(worker_line(worker, me))
     if pause.get('enabled'):
         age = pause.get('age_seconds')
+        # Pressure is sampled when a local job asks to be admitted, so an old
+        # sample means an idle local lane. `stale` read as a fault (2026-12-21).
         freshness = ('sample age unknown' if age is None else
-                     'sampled %gs ago%s' % (round(age, 1), '; stale' if pause.get('stale') else ''))
+                     'sampled %gs ago%s' % (round(age, 1),
+                                            '; resampled at the next local admission'
+                                            if pause.get('stale') else ''))
         if pause.get('paused'):
             print('local lane PAUSED: %s (max wait %gs; %s)'
                   % (pause.get('evidence'), pause.get('max_wait_seconds', 0), freshness))
@@ -577,9 +581,23 @@ def cmd_ps(args):
         print('%-14s %-6s %-10s %-16s %5s  %s' % (
             row.get('id', '')[:14], (row.get('lane') or 'remote')[:6],
             state_word(row)[:10], (row.get('remote') or '-')[:16],
-            '-' if row.get('exit_code') is None else row['exit_code'],
-            ' '.join(row.get('argv') or [])[:60]))
+            exit_word(row),
+            ' '.join(row.get('argv') or [])[:60]
+            + (' -> %s' % row['fell_back_to'] if row.get('fell_back_to') else '')))
     return 0
+
+
+def exit_word(row):
+    """The exit column. A row that fell back has no exit of its own to show.
+
+    Its stored 70 is bookkeeping for a submission that never ran, and beside a
+    local run that passed it read as a failure and was counted as one
+    (2026-12-21). The request's exit is its successor's, named after the
+    command; `--json` keeps the stored value.
+    """
+    if row.get('fell_back_to') or row.get('exit_code') is None:
+        return '-'
+    return row['exit_code']
 
 
 def ps_limit(value):
@@ -1098,7 +1116,10 @@ def main(argv=None):
     wait.add_argument('--max-wait', type=float, default=0)
     wait.set_defaults(func=cmd_wait)
 
-    ps = sub.add_parser('ps')
+    # `status` is what a caller who has not read the help types first (35 times
+    # in one session, 2026-12-21). It is `ps`, not a second command, so it is
+    # accepted and stays off the one-screen contract.
+    ps = sub.add_parser('ps', aliases=['status'])
     ps.add_argument('--limit', type=ps_limit, default=20,
                     help='recent completed runs (0–200, default 20); active runs always appear')
     ps.add_argument('--json', action='store_true')

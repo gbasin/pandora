@@ -27,6 +27,13 @@ from ..errors import SnapshotError
 
 MAX_ARCHIVE = 256 * 1024 * 1024
 MAX_EXPANDED = 1024 * 1024 * 1024
+# Seconds a claimed attempt waits for the broker to dispatch it, counted from
+# the claim. The OVH queue bound is three medians of the job's own run, as
+# little as 120 s, and the claim comes late in it: on 2026-12-19 seven claims
+# had 4 to 227 s of it left and none was dispatched, while the broker took 10
+# to 134 s to dispatch the attempts that ran.
+DISPATCH_SECONDS = 300
+DISPATCH_CEILING = 1800
 
 
 def durable_bytes(path, raw):
@@ -78,6 +85,9 @@ def config(paths):
         raise ValueError('Invalid overflow queue age')
     if type(data.get('max_claims',2)) is not int or not 1 <= data.get('max_claims',2) <= 16:
         raise ValueError('Invalid maximum outstanding overflow claims')
+    if (type(data.get('dispatch_seconds', DISPATCH_SECONDS)) is not int
+            or not 1 <= data.get('dispatch_seconds', DISPATCH_SECONDS) <= DISPATCH_CEILING):
+        raise ValueError('Invalid overflow dispatch wait')
     cold = data.get('cold_sizes',{})
     if (not isinstance(cold,dict) or any(key not in allowed or not isinstance(value,str) or value not in admission.CLASSES
                                       for key,value in cold.items())):
@@ -136,6 +146,19 @@ def claim_if_eligible(paths, ledger, row, *, now=None):
                   reservation_mib=reservation, ceiling_mib=ceiling, cpus_hint=cpus,
                   size_class=size, admitted_at=now)
     return True
+
+
+def dispatch_deadline(row, policy):
+    """When a claimed attempt the broker has not dispatched is given up.
+
+    Counted from the claim, with the wait pinned in the attempt's policy, so a
+    relay restart keeps the same deadline. An attempt claimed by an engine that
+    recorded no wait gets the default. The row's queue deadline bounds only the
+    wait for OVH: it applies when the row records no claim time.
+    """
+    if row['admitted_at']:
+        return row['admitted_at'] + policy.get('dispatch_seconds', DISPATCH_SECONDS)
+    return row['queue_deadline'] or float('inf')
 
 
 class Broker:
@@ -330,7 +353,7 @@ def supervise(root, run_id, *, broker=None, sleep=time.sleep):
                         if error.code != 404:
                             raise
                         error.close()
-                        if time.time() >= (row['queue_deadline'] or float('inf')):
+                        if time.time() >= dispatch_deadline(row, policy):
                             durable_json(failure,{'cause':'overflow-dispatch-timeout'})
                             continue
                         try:
@@ -353,7 +376,7 @@ def supervise(root, run_id, *, broker=None, sleep=time.sleep):
                         raise urllib.error.HTTPError('overflow',412,'packet identity conflict',{},None)
                     raw = None  # The broker now owns input custody; release staging RAM.
                     if (state.get('phase') == 'waiting'
-                            and time.time() >= (row['queue_deadline'] or float('inf'))):
+                            and time.time() >= dispatch_deadline(row, policy)):
                         durable_json(failure,{'cause':'overflow-dispatch-timeout'})
                         continue
                     if state.get('result_ready') and not failure.exists():

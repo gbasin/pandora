@@ -157,6 +157,16 @@ class Ledger:
                     if 'duplicate column' not in str(error):
                         raise
         self.db.execute('CREATE INDEX IF NOT EXISTS attempts_parent ON attempts(parent)')
+        # What the health poll counts every minute: outcomes, and attempts per
+        # client. Without these each count read every row of a ledger that
+        # keeps every finished run, payload columns included, and the poll
+        # outran its own 20 s timeout on a worker that was up (2026-12-19).
+        # With them both counts are answered from the index alone. Here and
+        # not in SCHEMA because `client` is an added column.
+        self.db.execute('CREATE INDEX IF NOT EXISTS attempts_outcome '
+                        'ON attempts(state, outcome)')
+        self.db.execute('CREATE INDEX IF NOT EXISTS attempts_client '
+                        'ON attempts(role, client)')
         self.db.executescript('''
             CREATE TABLE IF NOT EXISTS overflow_settlements(run_id TEXT PRIMARY KEY);
             CREATE TRIGGER IF NOT EXISTS overflow_requires_settlement

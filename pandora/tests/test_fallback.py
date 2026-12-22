@@ -1447,6 +1447,37 @@ class WorkerKnownDown(DaemonCase):
         self.assertEqual(meta['lane'], 'local')
         self.assertEqual(meta['reason'], 'fallback:worker-down')
 
+    def known_down(self):
+        FakeWorker.health_raises = WorkerUnreachable('timeout: no output within 20 s')
+        self.daemon.health.poll()
+        self.daemon.health.poll()
+        self.assertTrue(self.daemon.health.known_down())
+
+    def test_a_known_down_worker_is_still_tried_by_a_job_that_cannot_fall_back(self):
+        # 2026-12-19: the health call timed out against a worker that was up,
+        # and every large job was refused without asking it. The reading saves
+        # a timeout only for a job that then runs here.
+        self.known_down()
+        answer = self.call(['pnpm', 'surface'])
+        self.assertEqual(answer.exit, 0, answer.error)
+        meta = json.loads((self.state / 'runs' / answer.accepted['run'] / 'meta.json').read_text())
+        self.assertEqual(meta['lane'], 'remote')
+        self.assertFalse(self.marker.exists(), 'no local command ran')
+
+    def test_a_known_down_worker_that_is_down_refuses_on_the_submissions_evidence(self):
+        self.known_down()
+        before = self.daemon.health.state()['polls']
+        FakeWorker.raises = WorkerUnreachable('ssh: connect timed out')
+        answer = self.call(['pnpm', 'surface'])
+        self.assertEqual(answer.exit, 70)
+        self.assertEqual(answer.error['code'], 'fallback-refused')
+        self.assertIn('worker-unreachable (ssh: connect timed out)', answer.error['msg'])
+        self.assertFalse(self.marker.exists())
+        deadline = time.monotonic() + 5
+        while self.daemon.health.state()['polls'] == before and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertGreater(self.daemon.health.state()['polls'], before, 'the nudge polled')
+
     def test_ps_carries_the_worker_state(self):
         FakeWorker.health_raises = WorkerUnreachable('gone')
         self.daemon.health.poll()

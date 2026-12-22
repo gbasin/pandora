@@ -100,6 +100,8 @@ claimed gets the whole environment.
 | `pandora run --detach -- <pnpm args>` | Submit, print the run id, return: at `accepted`, or at once when the run is queued on the worker. For orchestrators. `--local` and `--remote` place the run. |
 
 `ps` reads the daemon's published status without probing the host or worker.
+A `fell_back` row shows `-` for its exit and ends with `-> <id>`, the local run
+that took the request over. That run's row carries the exit.
 Pressure is sampled when local admission needs it. Its age can therefore grow
 while the local lane is idle. The daemon retains up to 200 completed rows for
 status and rebuilds that view at startup. Older results remain available by

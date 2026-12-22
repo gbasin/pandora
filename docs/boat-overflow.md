@@ -35,6 +35,7 @@ token_file = "/run/secrets/pandora_token"
 allow = ["eichler:native-unit"]
 after_seconds = 60
 max_claims = 2
+dispatch_seconds = 300
 # signer = "ssh-ed25519 ... pandora-overflow"
 
 [cold_sizes]
@@ -77,9 +78,19 @@ once on stderr, records `destination` in the run's `meta.json`, and
 `pandora stats` counts the runs sent to Boat and those that timed out before
 dispatch. A run on the primary worker records no destination.
 
+`dispatch_seconds` is how long a claimed attempt waits for the broker to
+dispatch it, counted from the claim. The default is 300 and the maximum is
+1800. The wait is frozen with the claim, like the rest of the policy. It does
+not depend on the job's OVH queue bound, which can be as short as 120 seconds
+and is mostly spent before the claim. The broker starts a Pandora VM only when
+CI leaves room, so a short wait times out during CI bursts. The broker's own
+wait limit still applies. A waiting attempt counts against `max_claims` until
+it is dispatched or given up, so a longer wait holds a claim longer.
+
 If the dispatch wait expires, Pandora reports a Boat VM timeout and exits 70.
 It skips artifact retrieval and says no tests ran only when the broker confirms
-the task was never dispatched.
+the task was never dispatched. The run does not fall back to the local lane: a
+busy pool, like a busy worker, is not a reason to run the job on the Mac.
 
 The broker keeps source until primary acknowledgement and keeps acknowledged
 results/logs for seven days. Identity tombstones remain. Primary retention keeps
