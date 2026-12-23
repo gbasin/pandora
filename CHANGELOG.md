@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.3.33](https://github.com/gbasin/pandora/compare/v0.3.32...v0.3.33) (2026-12-23)
+
+
+### Bug Fixes
+
+* keep the per-file input inventory out of the ledger ([#303](https://github.com/gbasin/pandora/issues/303)) ([e8b9c40](https://github.com/gbasin/pandora/commit/e8b9c40fab9586ed3783dc03570d2832c4b62498))
+* read a job's recent durations from an index, not its whole history ([#302](https://github.com/gbasin/pandora/issues/302)) ([b5a90f9](https://github.com/gbasin/pandora/commit/b5a90f90ecf72586246c8a8f671f4f7c04351374))
+
 ## [0.3.32](https://github.com/gbasin/pandora/compare/v0.3.31...v0.3.32) (2026-12-22)
 
 
