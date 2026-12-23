@@ -31,7 +31,7 @@ from unittest import mock
 from pandora import cli
 from pandora.client import settings
 from pandora.client import worker as worker_module
-from pandora.engine import fanout, runner, service
+from pandora.engine import fanout, history, runner, service
 from pandora.engine.ledger import Ledger
 from pandora.engine.turbocache import Store
 from pandora.errors import ConfigError, EngineError
@@ -425,6 +425,25 @@ class ReceiptsAndChildren(unittest.TestCase):
         plan = ' / '.join(row['detail'] for row in self.ledger.db.execute(
             'EXPLAIN QUERY PLAN ' + asked[-1]))
         self.assertIn('USING INDEX attempts_created', plan)
+        self.assertNotIn('TEMP B-TREE', plan)
+
+    def test_recent_durations_are_read_from_the_index_alone(self):
+        # `submit` asks for these under the admission lock. Reading the job's
+        # finished rows, payloads included, held it for seconds (2026-12-23).
+        for index in range(6):
+            run_id = 'r%d' % index
+            claim(self.ledger, request_id='a:%d' % index, run_id=run_id, client=ALICE)
+            self.ledger.finish(run_id, outcome='passed', exit_code=0,
+                               durations={'execute': index + 1}, finished=1000 + index)
+        row = self.ledger.get('r0')
+        asked = []
+        self.ledger.db.set_trace_callback(asked.append)
+        values = history.samples(self.ledger, row['repo'], row['job'], limit=3)
+        self.ledger.db.set_trace_callback(None)
+        self.assertEqual(values, [6.0, 5.0, 4.0])
+        plan = ' / '.join(item['detail'] for item in self.ledger.db.execute(
+            'EXPLAIN QUERY PLAN ' + asked[-1]))
+        self.assertIn('USING COVERING INDEX attempts_history', plan)
         self.assertNotIn('TEMP B-TREE', plan)
 
     def test_live_counts_by_client(self):

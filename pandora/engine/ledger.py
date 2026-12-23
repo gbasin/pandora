@@ -172,6 +172,15 @@ class Ledger:
         # ledger to return 200 rows, and `stats` outran its 60 s timeout on
         # the worker (2026-12-22). With it the read stops after N rows.
         self.db.execute('CREATE INDEX IF NOT EXISTS attempts_created ON attempts(created)')
+        # The recent durations of one job (`history.samples`), which `submit`
+        # reads under the admission lock whenever a row has to queue. Without
+        # this it read every finished run of the job, evidence included: 20 GB
+        # and 5 s for `unit` on the worker, while every upload waited for the
+        # same lock and timed out as `worker-unreachable` (2026-12-23). It
+        # covers the query, so no attempt row is read at all.
+        self.db.execute('CREATE INDEX IF NOT EXISTS attempts_history ON attempts('
+                        'repo, job, state, finished, outcome, role, created, '
+                        'admitted_at, durations)')
         self.db.executescript('''
             CREATE TABLE IF NOT EXISTS overflow_settlements(run_id TEXT PRIMARY KEY);
             CREATE TRIGGER IF NOT EXISTS overflow_requires_settlement
