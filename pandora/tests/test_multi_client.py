@@ -445,6 +445,13 @@ class ReceiptsAndChildren(unittest.TestCase):
             'EXPLAIN QUERY PLAN ' + asked[-1]))
         self.assertIn('USING COVERING INDEX attempts_history', plan)
         self.assertNotIn('TEMP B-TREE', plan)
+        # And that index must not draw this one away from the input's few rows.
+        self.ledger.db.set_trace_callback(asked.append)
+        history.previous_verdict(self.ledger, row)
+        self.ledger.db.set_trace_callback(None)
+        plan = ' / '.join(item['detail'] for item in self.ledger.db.execute(
+            'EXPLAIN QUERY PLAN ' + asked[-1]))
+        self.assertIn('USING INDEX attempts_input', plan)
 
     def test_live_counts_by_client(self):
         claim(self.ledger, request_id='a:suite', run_id='ra', client=ALICE)

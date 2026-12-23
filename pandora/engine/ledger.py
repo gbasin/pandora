@@ -177,9 +177,12 @@ class Ledger:
         # this it read every finished run of the job, evidence included: 20 GB
         # and 5 s for `unit` on the worker, while every upload waited for the
         # same lock and timed out as `worker-unreachable` (2026-12-23). It
-        # covers the query, so no attempt row is read at all.
+        # covers the query, so no attempt row is read at all. `finished` comes
+        # before `state` on purpose: with `state` third, `previous_verdict`
+        # (also under the lock) leaves `attempts_input` for this index and
+        # reads every verdict of the job.
         self.db.execute('CREATE INDEX IF NOT EXISTS attempts_history ON attempts('
-                        'repo, job, state, finished, outcome, role, created, '
+                        'repo, job, finished, state, outcome, role, created, '
                         'admitted_at, durations)')
         self.db.executescript('''
             CREATE TABLE IF NOT EXISTS overflow_settlements(run_id TEXT PRIMARY KEY);
