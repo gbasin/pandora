@@ -252,7 +252,7 @@ class Ledger:
         fields = dict(state='finished', outcome=outcome, exit_code=exit_code,
                            peak_mib=peak_mib, finished=finished or now(),
                            durations=durations if durations is not None else {},
-                           evidence=evidence if evidence is not None else {},
+                           evidence=ledger_evidence(evidence),
                            receipt=receipt)
         if not overflow:
             return self.update(run_id, **fields)
@@ -319,6 +319,26 @@ class Ledger:
                                'GROUP BY state, outcome').fetchall()
         return [{'state': row['state'], 'outcome': row['outcome'], 'count': row['n']}
                 for row in rows]
+
+
+def ledger_evidence(evidence):
+    """The evidence a row keeps: all of it but the per-file input inventory.
+
+    The inventory names every file of the source tree, up to 1 MB a run, and
+    rows are never deleted, so it had made the worker's ledger 57 GB
+    (2026-12-23). The run's `result.json` holds it in full for as long as the
+    run directory is retained, and that file is where every reader takes it
+    from. The row keeps its digest. The caller's dict is left as it was: the
+    result is written from it.
+    """
+    if not isinstance(evidence, dict):
+        return evidence if evidence is not None else {}
+    inventory = evidence.get('input_inventory')
+    if not isinstance(inventory, dict) or 'entries' not in inventory:
+        return evidence
+    kept = {key: value for key, value in inventory.items() if key != 'entries'}
+    kept['entry_count'] = len(inventory['entries'])
+    return dict(evidence, input_inventory=kept)
 
 
 def row_to_dict(row):

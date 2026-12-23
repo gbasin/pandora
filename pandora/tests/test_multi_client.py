@@ -368,6 +368,25 @@ class ReceiptsAndChildren(unittest.TestCase):
             self.assertEqual((result['run_id'], result['client']), (run_id, name))
             self.assertTrue(self.paths.log(run_id).is_file())
 
+    def test_the_file_inventory_is_in_the_result_and_not_in_the_ledger(self):
+        # Rows are never deleted, and the inventory lists every file of the
+        # tree: it had grown the worker's ledger to 57 GB (2026-12-23).
+        self.admitted('a:suite', 'ra', ALICE)
+        inventory = {'v': 1, 'source_tree': 'c' * 40, 'sha256': 'a' * 64,
+                     'entries': {'src/%d.ts' % n: ['100644', 'blob', 'b' * 40]
+                                 for n in range(500)}}
+        evidence = {'cause': 'x', 'input_inventory': inventory}
+        result = runner.write_result(
+            self.paths, self.ledger, 'ra', outcome='infra_failed', layer='engine',
+            exit_code=None, peak_mib=0, durations={}, evidence=evidence, receipt=None)
+        on_disk = json.loads(self.paths.result('ra').read_text())
+        for kept in (evidence, result['evidence'], on_disk['evidence']):
+            self.assertEqual(kept['input_inventory'], inventory)
+        stored = self.ledger.get('ra')['evidence']
+        self.assertEqual(json.loads(stored), {'cause': 'x', 'input_inventory': {
+            'v': 1, 'source_tree': 'c' * 40, 'sha256': 'a' * 64, 'entry_count': 500}})
+        self.assertLess(len(stored), 300)
+
     def test_a_shard_belongs_to_its_parents_client(self):
         self.admitted('b:suite', 'rparent', BOB)
         plan = {'repo': 'demo', 'job': 'suite', 'input_id': 'input-a', 'source_path': '/src',
