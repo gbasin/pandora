@@ -36,7 +36,7 @@ family, keyed by its recipe (the fingerprint without pins), so `keep` never
 prunes it against a different toolchain -- only against the goldens pinned
 from the same recipe as its base image and lockfiles moved. Goldens no recorded
 attempt or persisted identity explains (built by hand) have neither a repository
-nor a `source_id` and share one `(unknown)` bucket; no enrollment ever names
+nor a `source_id` nor a recipe, and share one `(unknown)` bucket; no enrollment ever names
 it, so with enrollment data it ages out like any orphan, clocked by the
 instance creation time Incus reports.
 
@@ -84,7 +84,7 @@ def live_run_instances(paths):
 def family_of(item):
     """(repo, toolchain family) for one index row, and the words for it."""
     repo = item['repo'] or '(unknown)'
-    if item['repo'] is None:
+    if item['repo'] is None and not item.get('source_id') and not item.get('recipe'):
         return (repo, ''), repo
     if item.get('source_id'):
         return (repo, 'source:' + item['source_id']), '%s %s' % (repo, item['source_id'])
@@ -92,6 +92,26 @@ def family_of(item):
     # lockfile change, so the family is the recipe the pins were resolved from.
     recipe = item.get('recipe') or item['fingerprint']
     return (repo, 'recipe:' + recipe), '%s recipe-%s' % (repo, recipe)
+
+
+def with_repos(items):
+    """Index rows, with a repository for each golden retention made anonymous.
+
+    Only attempt directories name a golden's repository, and `retain` deletes
+    them. The `source_id` stays on the instance. When exactly one repository
+    is known to use it, the golden is that repository's. Otherwise it keeps a
+    family of its own, so idle toolchains never compete for one keep count.
+    """
+    owners = {}
+    for item in items:
+        if item['repo'] and item.get('source_id'):
+            owners.setdefault(item['source_id'], set()).add(item['repo'])
+    rows = []
+    for item in items:
+        owner = owners.get(item.get('source_id') or '', ())
+        rows.append(dict(item, repo=next(iter(owner)))
+                    if item['repo'] is None and len(owner) == 1 else item)
+    return rows
 
 
 def named(item, protect, newest):
@@ -140,7 +160,7 @@ def parse_families(values):
 
 
 def created_ts(text):
-    """Epoch seconds of an `incus list -c D` value, or 0 when it cannot be read.
+    """Epoch seconds of an `incus list -c c` value, or 0 when it cannot be read.
 
     Incus prints `2006/01/02 15:04 MST` in table and CSV output and RFC3339 in
     JSON. 0 means "no usable clock", and the sweep treats that as unknown age
@@ -168,7 +188,7 @@ def created_ts(text):
 
 
 def sweep(root, driver, *, keep=2, dry_run=False, protect=None, enrolled=None,
-          repos=None, drop=(), orphan_grace=86400):
+          repos=None, drop=(), orphan_grace=86400, unused=0, goldens_only=False):
     """`protect` is {fingerprint: repo-or-None}: goldens named by a config,
     each a golden's own fingerprint or a recipe's (`goldens.recipe_of`).
 
@@ -190,6 +210,13 @@ def sweep(root, driver, *, keep=2, dry_run=False, protect=None, enrolled=None,
     rule does not reach it, exactly as if `enrolled` were None for that
     family. The `(unknown)` family belongs to no repository, so any
     enrollment data covers it; `repos=None` covers everything.
+
+    `unused` is how many seconds a wanted golden past `keep` must have gone
+    without a run before it is collectable. 0 collects by rank alone. A golden
+    whose age cannot be read is kept when `unused` is set.
+
+    `goldens_only` skips the leaked instances and volumes. An unattended sweep
+    uses it: a canary's instances have no ledger row, so they look leaked.
     """
     paths = Paths(root)
     protect = dict(protect or {})
@@ -197,7 +224,6 @@ def sweep(root, driver, *, keep=2, dry_run=False, protect=None, enrolled=None,
     repos = None if repos is None else set(repos)
     drop = set(drop or ())
     started = time.monotonic()
-    live = live_run_instances(paths)
     # One read of the attempts for both: see `goldens.live_state`.
     protected, unsettled = golden_index.live_state(paths)
     removed, kept, failed = [], [], []
@@ -208,11 +234,13 @@ def sweep(root, driver, *, keep=2, dry_run=False, protect=None, enrolled=None,
         # listing that failed names nothing, so without this every volume in
         # the pool would read as leaked (#88). Abort before anything is touched.
         return aborted(driver, started, keep, dry_run, protect, enrolled, repos,
-                       drop, orphan_grace,
+                       drop, orphan_grace, unused, goldens_only,
                        'incus list failed, so nothing was swept: %s' % error)
 
-    # 1. leaked run instances
-    for item in instances:
+    # 1. leaked run instances. The ledger is read after the listing: a run's row
+    # is claimed before its instance exists, so no listed run can be missing.
+    live = {} if goldens_only else live_run_instances(paths)
+    for item in () if goldens_only else instances:
         name = item['name']
         if not name.startswith('run-') or name in live:
             continue
@@ -229,19 +257,21 @@ def sweep(root, driver, *, keep=2, dry_run=False, protect=None, enrolled=None,
     # re-list so the gap between "no instance of that name" and the delete is
     # the delete loop, not both listings; and each candidate is re-checked the
     # moment before its delete, which is what the gap is for (#88).
-    try:
-        rc, out, err = driver.incus('storage', 'volume', 'list', driver.pool,
-                                    '--format', 'csv', check=False, timeout=180)
-        if rc != 0:
-            # A nonzero listing is unusable, exactly like an exception: skip
-            # the sweep and say so, or the receipt reads ok while a leak sits.
-            raise RuntimeError('incus storage volume list exited %d%s'
-                               % (rc, ': ' + err.strip()[:160] if err.strip() else ''))
-        names = {item['name'] for item in driver.instances(check=True)}
-    except Exception as error:                                       # noqa: BLE001
-        failed.append({'kind': 'listing', 'name': 'incus list', 'removed': False,
-                       'why': 'volume sweep skipped: %s' % error})
-        out = ''
+    out, names = '', set()
+    if not goldens_only:
+        try:
+            rc, out, err = driver.incus('storage', 'volume', 'list', driver.pool,
+                                        '--format', 'csv', check=False, timeout=180)
+            if rc != 0:
+                # A nonzero listing is unusable, exactly like an exception: skip
+                # the sweep and say so, or the receipt reads ok while a leak sits.
+                raise RuntimeError('incus storage volume list exited %d%s'
+                                   % (rc, ': ' + err.strip()[:160] if err.strip() else ''))
+            names = {item['name'] for item in driver.instances(check=True)}
+        except Exception as error:                                   # noqa: BLE001
+            failed.append({'kind': 'listing', 'name': 'incus list', 'removed': False,
+                           'why': 'volume sweep skipped: %s' % error})
+            out = ''
     for line in out.splitlines():
         parts = line.split(',')
         if len(parts) < 2 or parts[0] != 'container' or parts[1] in names:
@@ -276,7 +306,7 @@ def sweep(root, driver, *, keep=2, dry_run=False, protect=None, enrolled=None,
     # The golden a recipe in `protect` means is the one its runs used last:
     # the client names recipes, and the worker names the golden each run used.
     newest = {}
-    for item in golden_index.index(paths, driver):
+    for item in with_repos(golden_index.index(paths, driver)):
         if not item['present']:
             continue
         if item.get('recipe'):
@@ -316,6 +346,14 @@ def sweep(root, driver, *, keep=2, dry_run=False, protect=None, enrolled=None,
                     reason = 'one of the %d most recently used for %s' % (keep, label)
                 else:
                     why = 'rank %d for %s, keep %d' % (rank + 1, label, keep)
+                    age = max(item['last_used'], created_ts(item['created']))
+                    if unused and not age:
+                        reason = 'past the keep count, but its age is unknown'
+                    elif unused and now - age <= unused:
+                        reason = ('last used %.1f h ago, collectable after %.1f h unused'
+                                  % ((now - age) / 3600, unused / 3600))
+                    elif unused:
+                        why += ', last used %.1f h ago' % ((now - age) / 3600)
             else:
                 # An orphan is judged on its own clock: last use, or the
                 # creation time Incus reports for a golden no attempt
@@ -389,6 +427,7 @@ def sweep(root, driver, *, keep=2, dry_run=False, protect=None, enrolled=None,
                             if enrolled is not None else None),
                'repos': sorted(repos) if repos is not None else None,
                'drop': sorted(drop), 'orphan_grace_hours': orphan_grace / 3600,
+               'unused_hours': unused / 3600, 'goldens_only': bool(goldens_only),
                'at': time.time(), 'seconds': round(time.monotonic() - started, 2),
                'removed': removed, 'kept': kept, 'failed': failed,
                # Estimate only: shared extents can remain in clones after removal.
@@ -400,7 +439,7 @@ def sweep(root, driver, *, keep=2, dry_run=False, protect=None, enrolled=None,
 
 
 def aborted(driver, started, keep, dry_run, protect, enrolled, repos, drop,
-            orphan_grace, reason):
+            orphan_grace, unused, goldens_only, reason):
     """The receipt of a sweep that removed nothing because it could not look."""
     try:
         pool = driver.pool_usage()
@@ -413,6 +452,7 @@ def aborted(driver, started, keep, dry_run, protect, enrolled, repos, drop,
                          if enrolled is not None else None),
             'repos': sorted(repos) if repos is not None else None,
             'drop': sorted(drop), 'orphan_grace_hours': orphan_grace / 3600,
+            'unused_hours': unused / 3600, 'goldens_only': bool(goldens_only),
             'at': time.time(), 'seconds': round(time.monotonic() - started, 2),
             'removed': [], 'kept': [],
             'failed': [{'kind': 'listing', 'name': 'incus list', 'removed': False,

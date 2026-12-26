@@ -135,9 +135,8 @@ def ledger_rows(paths):
             for row in connection.execute(
                     'select run_id, repo, job, state, created, instance from attempts'):
                 rows[row['run_id']] = dict(row)
-        except sqlite3.Error:
-            pass
-        connection.close()
+        finally:
+            connection.close()
     return rows
 
 

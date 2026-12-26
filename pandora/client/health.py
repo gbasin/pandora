@@ -130,7 +130,7 @@ class Monitor:
         self.nudge = threading.Event()
         self.current = {'worker': 'unknown', 'at': 0, 'reason': None, 'canary': None,
                         'disk': None, 'free_gib': None, 'floor_gib': None, 'goldens': 0,
-                        'ready': None, 'kernel_drift': False,
+                        'ready': None, 'kernel_drift': False, 'slow_starts': None,
                         'host': None, 'health': None, 'polls': 0, 'probe': None}
         self.failures = 0
         # When this monitor last logged a failed or a slow probe, on `timer`.
@@ -204,6 +204,7 @@ class Monitor:
                            goldens=len(answer.get('goldens') or []),
                            ready=answer.get('state'),
                            kernel_drift=bool(answer.get('kernel_drift')),
+                           slow_starts=slow_starts(answer),
                            health=answer, probe=self.probe_record(seconds, None))
 
     def probe_record(self, seconds, found):
@@ -513,6 +514,8 @@ def transitions(before, after):
                     'the kernel changed since the canary passed; re-run '
                     '`pandora worker canary --mark`'))
         named = True
+    if after.get('slow_starts') and not before.get('slow_starts'):
+        out.append(('pandora: worker starts are slow', after['slow_starts']))
     if now == 'degraded' and was not in ('degraded', 'down') and not named:
         # The specific edges already said their piece; this is for the
         # degradations none of them cover, like a state.json that is not ready.
@@ -526,6 +529,15 @@ def transitions(before, after):
                     '%.1f GiB free of a %.1f GiB floor; the floor is close'
                     % (after['free_gib'], after['floor_gib'])))
     return out
+
+
+def slow_starts(answer):
+    """One line when the worker's containers start slowly, else None."""
+    starts = answer.get('starts') or {}
+    if not starts.get('slow'):
+        return None
+    return ('container starts are slow: median %.1f s over the last %d run(s), limit %.0f s'
+            % (starts['median_seconds'], starts['runs'], starts['limit_seconds']))
 
 
 def failed(canary):
