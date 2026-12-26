@@ -12,6 +12,7 @@ import json
 import math
 import os
 import sqlite3
+import sys
 import tempfile
 from pathlib import Path, PurePosixPath
 import tarfile
@@ -142,7 +143,7 @@ def claim_if_eligible(paths, ledger, row, *, now=None):
     # Pin the entire operator policy with the attempt. Changes to the default
     # endpoint must not redirect an already submitted attempt after restart.
     durable_json(paths.attempt(row['run_id']) / 'overflow-policy.json', settings)
-    durable_bytes(paths.attempt(row['run_id']) / PACKET_FORMAT, b'2\n')
+    durable_bytes(paths.attempt(row['run_id']) / PACKET_FORMAT, CURRENT_FORMAT)
     ledger.update(row['run_id'], destination='boat', state='admitted',
                   reservation_mib=reservation, ceiling_mib=ceiling, cpus_hint=cpus,
                   size_class=size, admitted_at=now)
@@ -184,6 +185,7 @@ class Broker:
 
 
 PACKET_FORMAT = 'overflow-packet-format'
+CURRENT_FORMAT = b'2\n'
 
 
 def packet_of(paths,row):
@@ -323,6 +325,16 @@ def receive(paths, ledger, run_id, raw, policy):
     return result
 
 
+def known_format(paths, run_id):
+    """False for an attempt a newer engine claimed in a format this one cannot name.
+
+    The worker timer pins its bundle, so it can be older than the claimer. It
+    would compute another packet identity and settle the attempt as a conflict.
+    """
+    marker = paths.attempt(run_id) / PACKET_FORMAT
+    return not marker.exists() or marker.read_bytes() == CURRENT_FORMAT
+
+
 def relay_running(paths, run_id):
     """Whether a relay holds this attempt. Its lock says so; a pid can be reused."""
     with (paths.attempt(run_id) / 'overflow-relay.lock').open('a') as lock:
@@ -347,13 +359,17 @@ def restart_dead_relays(root, *, now=None, grace=60):
             if listed['destination'] != 'boat':
                 continue
             run_id = listed['run_id']
-            with gate(paths.root):
-                row = ledger.get(run_id)
-                if (row['state'] == 'finished' or now - (row['admitted_at'] or 0) < grace
-                        or not paths.attempt(run_id).is_dir() or relay_running(paths, run_id)):
-                    continue
-                ledger.update(run_id, supervisor_pid=runner.spawn(paths.root, run_id))
-            restarted.append(run_id)
+            try:
+                with gate(paths.root):
+                    row = ledger.get(run_id)
+                    if (row['state'] == 'finished' or now - (row['admitted_at'] or 0) < grace
+                            or not paths.attempt(run_id).is_dir()
+                            or not known_format(paths, run_id) or relay_running(paths, run_id)):
+                        continue
+                    ledger.update(run_id, supervisor_pid=runner.spawn(paths.root, run_id))
+                restarted.append(run_id)
+            except (OSError, sqlite3.OperationalError) as error:
+                print('relay %s not restarted: %s' % (run_id, error), file=sys.stderr)
     return restarted
 
 
@@ -372,9 +388,19 @@ def supervise(root, run_id, *, broker=None, sleep=time.sleep):
         broker = broker or Broker(policy,identity)
         with closing(Ledger(paths.ledger)) as ledger:
             raw = None
+            conflicted = False
+            lock_logged = None
             while True:
                 try:
                     row = ledger.get(run_id)
+                    if conflicted:
+                        # This named broker task belongs to another immutable
+                        # packet. Never cancel, acknowledge or follow it.
+                        result = runner.write_result(paths,ledger,run_id,outcome='infra_failed',
+                            layer='engine',exit_code=None,peak_mib=0,durations={},
+                            evidence={'cause':'overflow-identity-conflict'},receipt=None,overflow=True)
+                        durable_json(paths.result(run_id),result)
+                        return result
                     if row['state'] == 'finished' and paths.result(run_id).is_file():
                         broker.call(run_id, 'ack', method='POST', body=b'')
                         (paths.attempt(run_id) / 'overflow-ack.pending').unlink(missing_ok=True)
@@ -449,13 +475,8 @@ def supervise(root, run_id, *, broker=None, sleep=time.sleep):
                 except urllib.error.HTTPError as conflict:
                     conflict.close()
                     if conflict.code == 412:
-                        # This named broker task belongs to another immutable
-                        # packet. Never cancel, acknowledge or follow it.
-                        result = runner.write_result(paths,ledger,run_id,outcome='infra_failed',
-                            layer='engine',exit_code=None,peak_mib=0,durations={},
-                            evidence={'cause':'overflow-identity-conflict'},receipt=None,overflow=True)
-                        durable_json(paths.result(run_id),result)
-                        return result
+                        conflicted = True
+                        continue
                 except (OSError, ValueError, KeyError, tarfile.TarError):
                     # A network error is uncertainty, never permission to replay
                     # locally or fabricate a final result. Recovery keeps polling.
@@ -466,4 +487,9 @@ def supervise(root, run_id, *, broker=None, sleep=time.sleep):
                     # exited on it held their overflow claims for five days.
                     if 'locked' not in str(error):
                         raise
+                    if lock_logged is None or time.monotonic() - lock_logged >= 60:
+                        lock_logged = time.monotonic()
+                        print('%s relay %s: %s; retrying'
+                              % (time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), run_id, error),
+                              file=sys.stderr, flush=True)
                 sleep(2)

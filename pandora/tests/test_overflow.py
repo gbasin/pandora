@@ -201,6 +201,42 @@ class OverflowRouting(unittest.TestCase):
             result = overflow.supervise(self.paths.root,'r-original',broker=Fake(),sleep=lambda _:None)
         self.assertEqual(refused,[1]);self.assertEqual(result['outcome'],'passed')
 
+    def locked_finish(self, broker):
+        refused = [];finish = Ledger.finish
+        def locked_once(ledger, *args, **fields):
+            if not refused:
+                refused.append(1);raise sqlite3.OperationalError('database is locked')
+            return finish(ledger, *args, **fields)
+        with patch.object(Ledger,'finish',locked_once):
+            result = overflow.supervise(self.paths.root,'r-original',broker=broker,sleep=lambda _:None)
+        self.assertEqual(refused,[1])
+        self.assertEqual(self.ledger.get('r-original')['outcome'],result['outcome'])
+        return result
+
+    def test_a_lock_while_settling_is_retried_in_every_branch(self):
+        import urllib.error
+        class Collects:
+            def call(inner, run_id, action='', **kwargs):
+                return self.blob() if action == 'result' else self.state(result_ready=True,terminal=False)
+        class Terminal:
+            def call(inner, run_id, action='', **kwargs):
+                return self.state(result_ready=False,terminal=True)
+        class Conflict:
+            def call(inner, run_id, action='', **kwargs):
+                raise urllib.error.HTTPError('https://test',412,'conflict',{},None)
+        for broker,outcome in ((Collects,'passed'),(Terminal,'infra_failed'),(Conflict,'infra_failed')):
+            with self.subTest(broker.__name__):
+                self.setUp();self.claim()
+                self.assertEqual(self.locked_finish(broker())['outcome'],outcome)
+
+    def test_a_format_from_a_newer_engine_is_left_alone(self):
+        self.claim()
+        (self.attempt / overflow.PACKET_FORMAT).write_bytes(b'3\n')
+        later = self.ledger.get('r-original')['admitted_at'] + 61
+        with patch.object(runner,'spawn') as spawn:
+            self.assertEqual(overflow.restart_dead_relays(self.paths.root,now=later),[])
+        spawn.assert_not_called()
+
     def test_another_ledger_error_still_ends_the_relay(self):
         self.claim()
         class Fake:

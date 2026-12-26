@@ -749,6 +749,8 @@ def cmd_golden(args):
 
 def cmd_supervise(args):
     result = runner.supervise(args.root, args.run)
+    if result is None:
+        return emit({'ok': True, 'run_id': args.run, 'relay_already_running': True})
     return emit({'ok': True, 'run_id': args.run, 'outcome': result['outcome']})
 
 
