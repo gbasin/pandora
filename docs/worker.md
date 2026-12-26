@@ -549,9 +549,12 @@ shards.
 For unattended maintenance, run `scripts/install-worker-maintenance.sh BUNDLE
 ENGINE_ROOT` on the Linux worker as its worker user. Both paths must be absolute.
 `BUNDLE` must be a verified
-shipped engine bundle from this version or newer. This installs three systemd
-user timers: seven-day retention daily at 03:30 UTC, overdue queue expiry
-every five minutes, and source snapshot collection every five minutes. Source
+shipped engine bundle from this version or newer. This installs four systemd
+user timers: seven-day retention daily at 03:30 UTC, golden collection daily at
+04:00 UTC, overdue queue expiry every five minutes, and source snapshot
+collection every five minutes. Golden collection runs `gc --unused-days 7`: it
+removes a golden past the keep count once no run has used it for seven days.
+Source
 collection runs separately from health checks and preserves live, fresh, and
 recent reusable snapshots. Run `pandora worker gc-sources` to collect manually.
 The worker user needs linger enabled, as provisioning does. Install these timers
@@ -559,12 +562,12 @@ before upgrading clients that previously collected sources during health polls;
 without the timers, source collection requires a manual `gc-sources` or `retain`.
 The services pin that bundle so older clients cannot change maintenance code;
 rerun the installer with a newer bundle to update it. Logs and failures are in
-`journalctl --user -u pandora-retain -u pandora-expire-queued -u pandora-gc-sources`. To disable them,
-run `systemctl --user disable --now pandora-retain.timer pandora-expire-queued.timer pandora-gc-sources.timer`.
-These timers do not change golden GC or require restarting the engine.
+`journalctl --user -u pandora-retain -u pandora-expire-queued -u pandora-gc-sources -u pandora-gc-goldens`. To disable them,
+run `systemctl --user disable --now pandora-retain.timer pandora-expire-queued.timer pandora-gc-sources.timer pandora-gc-goldens.timer`.
+These timers do not require restarting the engine.
 
-Sweep leaked instances, leaked volumes and old goldens once a week. Read the
-dry run first.
+Without the timers, sweep leaked instances, leaked volumes and old goldens once
+a week. Read the dry run first.
 
 ```sh
 pandora worker gc --dry-run

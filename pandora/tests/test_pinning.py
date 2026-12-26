@@ -8,6 +8,7 @@ import hashlib
 import io
 import json
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -312,6 +313,27 @@ class Sweeps(SweepScratch):
         driver = self.driver([name_of(spec) for spec in specs])
         gc.sweep(self.root, driver, keep=1)
         self.assertEqual(driver.destroyed, [name_of(specs[0])])
+
+    def test_unused_collects_past_the_keep_count_only_after_that_long(self):
+        specs = [self.pinned(c * 64) for c in 'abcd']
+        now = time.time()
+        for index, days in enumerate((30, 8, 6, 0)):
+            self.attempt('r%d' % index, specs[index], now - days * 86400)
+        names = [name_of(spec) for spec in specs]
+        driver = self.driver(names)
+        receipt = gc.sweep(self.root, driver, keep=1, unused=7 * 86400)
+        self.assertEqual(sorted(driver.destroyed), sorted(names[:2]))
+        whys = {item['name']: item['why'] for item in receipt['kept']}
+        self.assertIn('collectable after 168.0 h unused', whys[names[2]])
+        self.assertEqual(receipt['unused_hours'], 168)
+
+    def test_unused_never_reaches_below_the_keep_count(self):
+        specs = [self.pinned(c * 64) for c in 'ab']
+        for index, spec in enumerate(specs):
+            self.attempt('r%d' % index, spec, 100.0 * (index + 1))
+        driver = self.driver([name_of(spec) for spec in specs])
+        gc.sweep(self.root, driver, keep=2, unused=7 * 86400)
+        self.assertEqual(driver.destroyed, [])
 
     def test_a_queued_unpinned_attempt_keeps_every_golden_of_its_recipe(self):
         specs = [self.pinned(c * 64) for c in 'ab']

@@ -312,6 +312,15 @@ class Ledger:
         return self.db.execute('SELECT * FROM attempts ORDER BY created DESC LIMIT ?',
                                (limit,)).fetchall()
 
+    def start_seconds(self, *, since, limit=100):
+        """Container start times of the newest finished runs this machine hosted."""
+        rows = self.db.execute('SELECT state, destination, durations FROM attempts '
+                               'WHERE created > ? ORDER BY created DESC LIMIT ?',
+                               (since, limit)).fetchall()
+        found = [json.loads(row['durations'] or '{}').get('start') for row in rows
+                 if row['state'] == 'finished' and row['destination'] != 'boat']
+        return [seconds for seconds in found if seconds is not None]
+
     def by_client(self, *, live=False):
         """{client: attempts} over whole runs (not shards), live ones only or all.
 

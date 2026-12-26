@@ -168,7 +168,7 @@ def created_ts(text):
 
 
 def sweep(root, driver, *, keep=2, dry_run=False, protect=None, enrolled=None,
-          repos=None, drop=(), orphan_grace=86400):
+          repos=None, drop=(), orphan_grace=86400, unused=0):
     """`protect` is {fingerprint: repo-or-None}: goldens named by a config,
     each a golden's own fingerprint or a recipe's (`goldens.recipe_of`).
 
@@ -190,6 +190,10 @@ def sweep(root, driver, *, keep=2, dry_run=False, protect=None, enrolled=None,
     rule does not reach it, exactly as if `enrolled` were None for that
     family. The `(unknown)` family belongs to no repository, so any
     enrollment data covers it; `repos=None` covers everything.
+
+    `unused` is how many seconds a wanted golden past `keep` must have gone
+    without a run before it is collectable. 0 collects by rank alone. A golden
+    whose age cannot be read is kept when `unused` is set.
     """
     paths = Paths(root)
     protect = dict(protect or {})
@@ -316,6 +320,14 @@ def sweep(root, driver, *, keep=2, dry_run=False, protect=None, enrolled=None,
                     reason = 'one of the %d most recently used for %s' % (keep, label)
                 else:
                     why = 'rank %d for %s, keep %d' % (rank + 1, label, keep)
+                    age = max(item['last_used'], created_ts(item['created']))
+                    if unused and not age:
+                        reason = 'past the keep count, but its age is unknown'
+                    elif unused and now - age <= unused:
+                        reason = ('last used %.1f h ago, collectable after %.1f h unused'
+                                  % ((now - age) / 3600, unused / 3600))
+                    elif unused:
+                        why += ', last used %.1f h ago' % ((now - age) / 3600)
             else:
                 # An orphan is judged on its own clock: last use, or the
                 # creation time Incus reports for a golden no attempt
@@ -389,6 +401,7 @@ def sweep(root, driver, *, keep=2, dry_run=False, protect=None, enrolled=None,
                             if enrolled is not None else None),
                'repos': sorted(repos) if repos is not None else None,
                'drop': sorted(drop), 'orphan_grace_hours': orphan_grace / 3600,
+               'unused_hours': unused / 3600,
                'at': time.time(), 'seconds': round(time.monotonic() - started, 2),
                'removed': removed, 'kept': kept, 'failed': failed,
                # Estimate only: shared extents can remain in clones after removal.
