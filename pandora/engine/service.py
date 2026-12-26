@@ -34,6 +34,7 @@ import argparse
 import json
 import os
 import re
+import statistics
 import sys
 import time
 import uuid
@@ -551,6 +552,20 @@ def ledger_clients(ledger, *, live=False):
             for client, count in ledger.by_client(live=live).items()}
 
 
+# A healthy clone starts in 0.3 s. On 2026-12-20 starts rose to 10 s and then
+# 40 s, and nothing reported it for six days.
+SLOW_START_SECONDS = 5.0
+MIN_STARTS = 5
+
+
+def recent_starts(ledger):
+    """The typical container start over the last day, and whether it is slow."""
+    seconds = ledger.start_seconds(since=time.time() - 86400)
+    median = round(statistics.median(seconds), 2) if seconds else None
+    return {'runs': len(seconds), 'median_seconds': median, 'limit_seconds': SLOW_START_SECONDS,
+            'slow': len(seconds) >= MIN_STARTS and median > SLOW_START_SECONDS}
+
+
 def cmd_health(args):
     """One cheap answer to "is this worker fit to take work right now".
 
@@ -610,7 +625,7 @@ def cmd_health(args):
               'canary': {'ok': canary.get('ok'), 'failures': canary.get('failures'),
                          'seconds': canary.get('seconds')} if canary else None,
               'kernel': kernel, 'canary_kernel': state.get('kernel'),
-              'kernel_drift': kernel_drift,
+              'kernel_drift': kernel_drift, 'starts': recent_starts(ledger),
               'src_removed': None}
     store.close()
     ledger.close()

@@ -272,6 +272,8 @@ def cmd_gc(args):
         argv += ['--drop-family', family]
     if getattr(args, 'orphan_hours', None) is not None:
         argv += ['--orphan-hours', str(args.orphan_hours)]
+    if getattr(args, 'unused_days', None) is not None:
+        argv += ['--unused-days', str(args.unused_days)]
     answer = remote_call(args, argv, timeout=900)
     if args.json:
         print(json.dumps(answer, indent=1, sort_keys=True))
@@ -432,6 +434,9 @@ def add_parser(sub):
     node.add_argument('--orphan-hours', type=float, default=None, metavar='H',
                       help='grace after last use before a family no enrolled config names '
                            'is collected (default: 24)')
+    node.add_argument('--unused-days', type=float, default=None, metavar='D',
+                      help='collect a golden past the keep count only after D days '
+                           'without a run (default: 0, the keep count alone)')
     node.add_argument('--versions', default=None)
     node.set_defaults(func=cmd_gc)
 

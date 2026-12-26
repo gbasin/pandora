@@ -10,10 +10,20 @@ case "$bundle:$engine_root" in *[!a-zA-Z0-9_./:-]*) echo 'unsupported characters
 for action in retain expire-queued gc-sources; do
   (cd "$bundle" && PYTHONPATH="$bundle" /usr/bin/python3 -m pandora.engine.service "$action" --help >/dev/null)
 done
+(cd "$bundle" && PYTHONPATH="$bundle" /usr/bin/python3 -m pandora.worker.service gc --help | grep -q -- --goldens-only) \
+  || { echo 'bundle has no gc --goldens-only' >&2; exit 64; }
 units="$HOME/.config/systemd/user"
 mkdir -p "$units"
-for action in retain expire-queued gc-sources; do
-  if [ "$action" = retain ]; then
+for action in retain expire-queued gc-sources gc-goldens; do
+  module=pandora.engine.service
+  root_flag=--root
+  if [ "$action" = gc-goldens ]; then
+    module=pandora.worker.service
+    root_flag=--engine-root
+    args='gc --goldens-only --unused-days 7'
+    schedule='OnCalendar=*-*-* 04:00:00 UTC
+Persistent=true'
+  elif [ "$action" = retain ]; then
     args='retain --keep 604800 --keep-failed 604800'
     schedule='OnCalendar=*-*-* 03:30:00 UTC
 Persistent=true'
@@ -29,7 +39,7 @@ Description=Pandora worker $action
 Type=oneshot
 Environment=PYTHONPATH=$bundle
 WorkingDirectory=$bundle
-ExecStart=/usr/bin/python3 -m pandora.engine.service --root $engine_root $args
+ExecStart=/usr/bin/python3 -m $module $root_flag $engine_root $args
 TimeoutStartSec=30min
 $(if [ "$action" = expire-queued ]; then echo KillMode=process; fi)
 EOF
@@ -43,5 +53,5 @@ WantedBy=timers.target
 EOF
 done
 systemctl --user daemon-reload
-systemctl --user enable --now pandora-retain.timer pandora-expire-queued.timer pandora-gc-sources.timer
-systemctl --user list-timers pandora-retain.timer pandora-expire-queued.timer pandora-gc-sources.timer --no-pager
+systemctl --user enable --now pandora-retain.timer pandora-expire-queued.timer pandora-gc-sources.timer pandora-gc-goldens.timer
+systemctl --user list-timers pandora-retain.timer pandora-expire-queued.timer pandora-gc-sources.timer pandora-gc-goldens.timer --no-pager

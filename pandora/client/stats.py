@@ -485,6 +485,12 @@ def render_worker(worker):
     if health.get('kernel_drift'):
         lines.append('  kernel drift: running %s, the canary passed on %s'
                      % (health.get('kernel'), health.get('canary_kernel')))
+    starts = health.get('starts') or {}
+    if starts.get('median_seconds') is not None:
+        lines.append('  container starts: median %.1f s over %d run(s)%s'
+                     % (starts['median_seconds'], starts['runs'],
+                        ', SLOW (limit %.0f s)' % starts['limit_seconds']
+                        if starts.get('slow') else ''))
     clients = health.get('by_client') or {}
     if clients:
         live = health.get('live_by_client') or {}

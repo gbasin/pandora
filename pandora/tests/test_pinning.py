@@ -8,6 +8,7 @@ import hashlib
 import io
 import json
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -312,6 +313,79 @@ class Sweeps(SweepScratch):
         driver = self.driver([name_of(spec) for spec in specs])
         gc.sweep(self.root, driver, keep=1)
         self.assertEqual(driver.destroyed, [name_of(specs[0])])
+
+    def test_unused_collects_past_the_keep_count_only_after_that_long(self):
+        specs = [self.pinned(c * 64) for c in 'abcd']
+        now = time.time()
+        for index, days in enumerate((30, 8, 6, 0)):
+            self.attempt('r%d' % index, specs[index], now - days * 86400)
+        names = [name_of(spec) for spec in specs]
+        driver = self.driver(names)
+        receipt = gc.sweep(self.root, driver, keep=1, unused=7 * 86400)
+        self.assertEqual(sorted(driver.destroyed), sorted(names[:2]))
+        whys = {item['name']: item['why'] for item in receipt['kept']}
+        self.assertIn('collectable after 168.0 h unused', whys[names[2]])
+        self.assertEqual(receipt['unused_hours'], 168)
+
+    def identified(self, specs, days):
+        """A driver whose goldens carry identities and whose attempts retention deleted."""
+        names = [name_of(spec) for spec in specs]
+        now = time.time()
+        known = {name: {'fingerprint': name[len('golden-'):], 'recipe': goldens.recipe_of(spec),
+                        'pins': spec.get('pins') or {}, 'source_id': spec.get('source_id', ''),
+                        'base_image': spec['base_image'], 'last_used': now - age * 86400}
+                 for name, spec, age in zip(names, specs, days)}
+        driver = self.driver(names)
+        driver.golden_metadata = known.get
+        return names, driver
+
+    def test_each_idle_toolchain_keeps_its_goldens_after_retention(self):
+        specs = [dict(self.pinned('a' * 64), source_id='tool-%d' % n) for n in range(4)]
+        _names, driver = self.identified(specs, (8, 9, 10, 11))
+        gc.sweep(self.root, driver, keep=2, unused=7 * 86400, goldens_only=True)
+        self.assertEqual(driver.destroyed, [])
+
+    def test_a_golden_retention_made_anonymous_still_ranks_with_its_repository(self):
+        specs = [dict(self.pinned(c * 64), source_id='tool') for c in 'abc']
+        names, driver = self.identified(specs, (0, 1, 9))
+        self.attempt('r0', specs[0], time.time())
+        gc.sweep(self.root, driver, keep=2, unused=7 * 86400, goldens_only=True)
+        self.assertEqual(driver.destroyed, [names[2]])
+
+    def test_an_unknown_age_is_kept_when_unused_is_set(self):
+        specs = [dict(self.pinned(c * 64), source_id='tool') for c in 'abc']
+        names, driver = self.identified(specs, (0, 1, 2))
+        driver.golden_metadata(names[2])['last_used'] = 0
+        receipt = gc.sweep(self.root, driver, keep=2, unused=7 * 86400)
+        self.assertEqual(driver.destroyed, [])
+        self.assertIn('age is unknown', {i['name']: i['why'] for i in receipt['kept']}[names[2]])
+
+    def test_goldens_only_leaves_run_and_canary_instances(self):
+        driver = self.driver(['run-gone', 'run-canary-1'])
+        gc.sweep(self.root, driver, goldens_only=True)
+        self.assertEqual(driver.destroyed, [])
+        gc.sweep(self.root, driver)
+        self.assertIn('run-gone', driver.destroyed)
+
+    def test_a_run_that_starts_mid_sweep_is_not_leaked(self):
+        driver = self.driver([])
+        listing = driver.instances
+        def started(**kwargs):
+            if not driver._instances:
+                self.attempt('new', self.pinned('a' * 64), time.time(), state='running')
+                driver._instances = [{'name': 'run-new', 'state': 'RUNNING', 'created': ''}]
+            return listing(**kwargs)
+        driver.instances = started
+        gc.sweep(self.root, driver)
+        self.assertEqual(driver.destroyed, [])
+
+    def test_unused_never_reaches_below_the_keep_count(self):
+        specs = [self.pinned(c * 64) for c in 'ab']
+        for index, spec in enumerate(specs):
+            self.attempt('r%d' % index, spec, 100.0 * (index + 1))
+        driver = self.driver([name_of(spec) for spec in specs])
+        gc.sweep(self.root, driver, keep=2, unused=7 * 86400)
+        self.assertEqual(driver.destroyed, [])
 
     def test_a_queued_unpinned_attempt_keeps_every_golden_of_its_recipe(self):
         specs = [self.pinned(c * 64) for c in 'ab']

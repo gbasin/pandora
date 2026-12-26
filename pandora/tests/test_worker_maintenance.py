@@ -38,6 +38,10 @@ class WorkerMaintenanceInstallerTest(unittest.TestCase):
         (directory / 'pandora/.bundle').write_text('synthetic-test-bundle\n')
         (engine / '__init__.py').touch()
         (engine / 'service.py').write_text('raise SystemExit(%d)\n' % exit_code)
+        worker = directory / 'pandora/worker'
+        worker.mkdir(parents=True, exist_ok=True)
+        (worker / '__init__.py').touch()
+        (worker / 'service.py').write_text("print('--unused-days --goldens-only')\n")
 
     def install(self, bundle=None, root=None):
         return subprocess.run(['sh', str(SCRIPT), str(bundle or self.bundle),
@@ -75,7 +79,8 @@ class WorkerMaintenanceInstallerTest(unittest.TestCase):
         self.assertIn('WorkingDirectory=' + str(self.bundle), unit)
         self.assertIn('ExecStart=/usr/bin/python3 ', unit)
         self.assertIn('--root ' + str(self.root / 'engine'), unit)
-        self.assertIn('enable --now pandora-retain.timer pandora-expire-queued.timer pandora-gc-sources.timer',
+        self.assertIn('enable --now pandora-retain.timer pandora-expire-queued.timer '
+                      'pandora-gc-sources.timer pandora-gc-goldens.timer',
                       self.log.read_text())
 
     def test_source_collection_is_scheduled_separately_every_five_minutes(self):
@@ -96,8 +101,24 @@ class WorkerMaintenanceInstallerTest(unittest.TestCase):
         units = self.home / '.config/systemd/user'
         self.assertIn('\nKillMode=process\n',
                       (units / 'pandora-expire-queued.service').read_text())
-        for other in ('retain', 'gc-sources'):
+        for other in ('retain', 'gc-sources', 'gc-goldens'):
             self.assertNotIn('KillMode', (units / ('pandora-%s.service' % other)).read_text())
+
+    def test_unused_goldens_are_collected_nightly_by_the_worker_service(self):
+        result = self.install()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        units = self.home / '.config/systemd/user'
+        self.assertIn('-m pandora.worker.service --engine-root %s gc --goldens-only --unused-days 7\n'
+                      % (self.root / 'engine'),
+                      (units / 'pandora-gc-goldens.service').read_text())
+        self.assertIn('OnCalendar=*-*-* 04:00:00 UTC',
+                      (units / 'pandora-gc-goldens.timer').read_text())
+
+    def test_old_bundle_without_goldens_only_is_rejected_before_writes(self):
+        (self.bundle / 'pandora/worker/service.py').write_text("print('--keep')\n")
+        result = self.install()
+        self.assertNotEqual(result.returncode, 0)
+        self.assert_untouched()
 
     def test_old_bundle_without_source_collection_is_rejected_before_writes(self):
         (self.bundle / 'pandora/engine/service.py').write_text(

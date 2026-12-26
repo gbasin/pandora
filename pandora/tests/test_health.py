@@ -3,6 +3,7 @@ what a stale reading is allowed to claim."""
 import json
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -147,6 +148,73 @@ class EngineProbe(unittest.TestCase):
         result = self.probe(capacity_error=subprocess.TimeoutExpired('btrfs', 5))
         self.assertFalse(result['capacity']['measured'])
         self.assertTrue(result['ok'])
+
+
+class Starts(unittest.TestCase):
+    def measured(self, seconds, destination=None, age=60):
+        from pandora.engine import service
+        from pandora.engine.ledger import Ledger
+        with tempfile.TemporaryDirectory() as home:
+            ledger = Ledger(Path(home) / 'ledger.db')
+            for index, start in enumerate(seconds):
+                run = 'r%d' % index
+                ledger.claim('q' + run, run, repo='demo', job='unit', input_id=run,
+                             source_path='/src', argv=['node'], env={}, cwd='/work',
+                             outputs=[], size_class='small')
+                ledger.finish(run, outcome='passed', exit_code=0, durations={'start': start})
+                ledger.db.execute('UPDATE attempts SET created=?, destination=? WHERE run_id=?',
+                                  (time.time() - age, destination, run))
+            found = service.recent_starts(ledger)
+            ledger.close()
+            return found
+
+    def test_a_slow_median_is_slow_and_one_slow_start_is_not(self):
+        self.assertTrue(self.measured([38, 40, 39, 41, 0.3])['slow'])
+        self.assertFalse(self.measured([0.3, 0.3, 0.4, 0.3, 40])['slow'])
+
+    def test_too_few_old_or_boat_starts_say_nothing(self):
+        self.assertFalse(self.measured([40, 40, 40, 40])['slow'])
+        self.assertEqual(self.measured([40] * 6, age=2 * 86400)['runs'], 0)
+        self.assertEqual(self.measured([40] * 6, destination='boat')['runs'], 0)
+
+    def test_boat_runs_do_not_crowd_out_the_sample(self):
+        from pandora.engine import service
+        from pandora.engine.ledger import Ledger
+        with tempfile.TemporaryDirectory() as home:
+            ledger = Ledger(Path(home) / 'ledger.db')
+            for index in range(130):
+                run, boat = 'r%d' % index, index >= 10
+                ledger.claim('q' + run, run, repo='demo', job='unit', input_id=run,
+                             source_path='/src', argv=['node'], env={}, cwd='/work',
+                             outputs=[], size_class='small')
+                ledger.finish(run, outcome='passed', exit_code=0, durations={'start': 40})
+                ledger.db.execute('UPDATE attempts SET created=?, destination=? WHERE run_id=?',
+                                  (time.time() - 200 + index, 'boat' if boat else None, run))
+            found = service.recent_starts(ledger)
+            ledger.close()
+        self.assertEqual(found['runs'], 10)
+        self.assertTrue(found['slow'])
+
+    def test_the_client_announces_the_edge_once_and_stays_reachable(self):
+        slow = {'runs': 9, 'median_seconds': 38.2, 'limit_seconds': 5.0, 'slow': True}
+        mon, worker, notes = monitor(answer())
+        mon.poll()
+        worker.reply = answer(starts=slow)
+        self.assertEqual(mon.poll()['worker'], 'reachable')
+        mon.poll()
+        self.assertEqual([t for t, _ in notes], ['pandora: worker starts are slow'])
+        self.assertIn('median 38.2 s', notes[0][1])
+
+    def test_doctor_warns_and_stats_shows_it(self):
+        from pandora.client import doctor, stats
+        slow = {'runs': 9, 'median_seconds': 38.2, 'limit_seconds': 5.0, 'slow': True}
+        mon, _, _ = monitor(answer(starts=slow))
+        item = doctor.check_worker({'health': mon.poll()}, '/nowhere')
+        self.assertEqual(item['status'], 'warn')
+        self.assertIn('container starts are slow', item['detail'])
+        self.assertIn('container starts: median 38.2 s over 9 run(s), SLOW',
+                      '\n'.join(stats.render_worker({'worker': 'reachable',
+                                                     'health': answer(starts=slow)})))
 
 
 class Staleness(unittest.TestCase):

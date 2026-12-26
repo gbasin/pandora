@@ -376,6 +376,9 @@ def check_worker(pong, state):
                                            else ' (%s failure)' % probe.get('stage'))
     line += ', from ' + source
     status = {'reachable': OK, 'degraded': WARN, 'down': FAIL}.get(health.get('worker'), WARN)
+    if health.get('slow_starts'):
+        line += '; ' + health['slow_starts']
+        status = WARN if status == OK else status
     return check('worker', status, line, worker=health.get('worker'))
 
 
