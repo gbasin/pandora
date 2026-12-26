@@ -202,7 +202,8 @@ test this, because it runs on a machine that is already up.
 
 ## 6. Keep it
 
-Run `pandora worker gc --dry-run` weekly. Read what it would remove. Run
+The nightly maintenance timer removes goldens unused for seven days. It does not
+remove leaked instances or volumes. Run `pandora worker gc --dry-run` weekly. Read what it would remove. Run
 `pandora worker gc` when you agree with it. The sweep removes leaked run
 instances, leaked storage volumes and goldens past the keep count. The keep
 count applies per toolchain family, not per repository. The sweep never removes

@@ -10,8 +10,8 @@ case "$bundle:$engine_root" in *[!a-zA-Z0-9_./:-]*) echo 'unsupported characters
 for action in retain expire-queued gc-sources; do
   (cd "$bundle" && PYTHONPATH="$bundle" /usr/bin/python3 -m pandora.engine.service "$action" --help >/dev/null)
 done
-(cd "$bundle" && PYTHONPATH="$bundle" /usr/bin/python3 -m pandora.worker.service gc --help | grep -q -- --unused-days) \
-  || { echo 'bundle has no gc --unused-days' >&2; exit 64; }
+(cd "$bundle" && PYTHONPATH="$bundle" /usr/bin/python3 -m pandora.worker.service gc --help | grep -q -- --goldens-only) \
+  || { echo 'bundle has no gc --goldens-only' >&2; exit 64; }
 units="$HOME/.config/systemd/user"
 mkdir -p "$units"
 for action in retain expire-queued gc-sources gc-goldens; do
@@ -20,7 +20,7 @@ for action in retain expire-queued gc-sources gc-goldens; do
   if [ "$action" = gc-goldens ]; then
     module=pandora.worker.service
     root_flag=--engine-root
-    args='gc --unused-days 7'
+    args='gc --goldens-only --unused-days 7'
     schedule='OnCalendar=*-*-* 04:00:00 UTC
 Persistent=true'
   elif [ "$action" = retain ]; then

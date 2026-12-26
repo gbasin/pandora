@@ -177,6 +177,24 @@ class Starts(unittest.TestCase):
         self.assertEqual(self.measured([40] * 6, age=2 * 86400)['runs'], 0)
         self.assertEqual(self.measured([40] * 6, destination='boat')['runs'], 0)
 
+    def test_boat_runs_do_not_crowd_out_the_sample(self):
+        from pandora.engine import service
+        from pandora.engine.ledger import Ledger
+        with tempfile.TemporaryDirectory() as home:
+            ledger = Ledger(Path(home) / 'ledger.db')
+            for index in range(130):
+                run, boat = 'r%d' % index, index >= 10
+                ledger.claim('q' + run, run, repo='demo', job='unit', input_id=run,
+                             source_path='/src', argv=['node'], env={}, cwd='/work',
+                             outputs=[], size_class='small')
+                ledger.finish(run, outcome='passed', exit_code=0, durations={'start': 40})
+                ledger.db.execute('UPDATE attempts SET created=?, destination=? WHERE run_id=?',
+                                  (time.time() - 200 + index, 'boat' if boat else None, run))
+            found = service.recent_starts(ledger)
+            ledger.close()
+        self.assertEqual(found['runs'], 10)
+        self.assertTrue(found['slow'])
+
     def test_the_client_announces_the_edge_once_and_stays_reachable(self):
         slow = {'runs': 9, 'median_seconds': 38.2, 'limit_seconds': 5.0, 'slow': True}
         mon, worker, notes = monitor(answer())

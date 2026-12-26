@@ -314,11 +314,11 @@ class Ledger:
 
     def start_seconds(self, *, since, limit=100):
         """Container start times of the newest finished runs this machine hosted."""
-        rows = self.db.execute('SELECT state, destination, durations FROM attempts '
-                               'WHERE created > ? ORDER BY created DESC LIMIT ?',
-                               (since, limit)).fetchall()
-        found = [json.loads(row['durations'] or '{}').get('start') for row in rows
-                 if row['state'] == 'finished' and row['destination'] != 'boat']
+        rows = self.db.execute("SELECT durations FROM attempts WHERE created > ? "
+                               "AND state='finished' AND durations LIKE '%\"start\"%' "
+                               "AND coalesce(destination, '') <> 'boat' "
+                               'ORDER BY created DESC LIMIT ?', (since, limit)).fetchall()
+        found = [json.loads(row['durations']).get('start') for row in rows]
         return [seconds for seconds in found if seconds is not None]
 
     def by_client(self, *, live=False):

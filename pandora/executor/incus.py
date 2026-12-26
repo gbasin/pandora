@@ -497,7 +497,7 @@ class IncusDriver(Executor):
         deletes what the listing does not name. `check=True` raises instead, so
         gc can tell "no instances" from "could not look" (#88).
         """
-        rc, out, err = self.incus('list', '--format', 'csv', '-c', 'nsD', check=False,
+        rc, out, err = self.incus('list', '--format', 'csv', '-c', 'nsc', check=False,
                                   timeout=timeout)
         rows = []
         if rc != 0:

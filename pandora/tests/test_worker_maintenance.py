@@ -41,7 +41,7 @@ class WorkerMaintenanceInstallerTest(unittest.TestCase):
         worker = directory / 'pandora/worker'
         worker.mkdir(parents=True, exist_ok=True)
         (worker / '__init__.py').touch()
-        (worker / 'service.py').write_text("print('--unused-days')\n")
+        (worker / 'service.py').write_text("print('--unused-days --goldens-only')\n")
 
     def install(self, bundle=None, root=None):
         return subprocess.run(['sh', str(SCRIPT), str(bundle or self.bundle),
@@ -99,13 +99,13 @@ class WorkerMaintenanceInstallerTest(unittest.TestCase):
         result = self.install()
         self.assertEqual(result.returncode, 0, result.stderr)
         units = self.home / '.config/systemd/user'
-        self.assertIn('-m pandora.worker.service --engine-root %s gc --unused-days 7\n'
+        self.assertIn('-m pandora.worker.service --engine-root %s gc --goldens-only --unused-days 7\n'
                       % (self.root / 'engine'),
                       (units / 'pandora-gc-goldens.service').read_text())
         self.assertIn('OnCalendar=*-*-* 04:00:00 UTC',
                       (units / 'pandora-gc-goldens.timer').read_text())
 
-    def test_old_bundle_without_unused_days_is_rejected_before_writes(self):
+    def test_old_bundle_without_goldens_only_is_rejected_before_writes(self):
         (self.bundle / 'pandora/worker/service.py').write_text("print('--keep')\n")
         result = self.install()
         self.assertNotEqual(result.returncode, 0)

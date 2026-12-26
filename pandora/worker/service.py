@@ -177,10 +177,12 @@ def cmd_gc(args):
                        repos=None if args.repos is None else set(args.repos),
                        drop=args.drop_family,
                        orphan_grace=args.orphan_hours * 3600,
-                       unused=args.unused_days * 86400)
+                       unused=args.unused_days * 86400, goldens_only=args.goldens_only)
     if not args.dry_run:
         gc.write_receipt(worker_dir(args.root), receipt)
-    return emit(receipt)
+    emit(receipt)
+    # The timer's only signal is its exit code. A client reads `ok` instead.
+    return 1 if args.goldens_only and not receipt['ok'] else 0
 
 
 def cmd_canary(args):
@@ -259,6 +261,7 @@ def main(argv=None):
     sweep.add_argument('--drop-family', action='append', default=[], metavar='FAMILY')
     sweep.add_argument('--orphan-hours', type=float, default=24.0)
     sweep.add_argument('--unused-days', type=float, default=0.0)
+    sweep.add_argument('--goldens-only', action='store_true')
     sweep.set_defaults(func=cmd_gc)
     gate = sub.add_parser('canary')
     gate.add_argument('--journey', default=None)

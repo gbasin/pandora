@@ -552,8 +552,11 @@ ENGINE_ROOT` on the Linux worker as its worker user. Both paths must be absolute
 shipped engine bundle from this version or newer. This installs four systemd
 user timers: seven-day retention daily at 03:30 UTC, golden collection daily at
 04:00 UTC, overdue queue expiry every five minutes, and source snapshot
-collection every five minutes. Golden collection runs `gc --unused-days 7`: it
-removes a golden past the keep count once no run has used it for seven days.
+collection every five minutes. Golden collection runs `gc --goldens-only
+--unused-days 7` on the worker. It removes a golden past the keep count once no
+run has used it for seven days, and never touches runs or volumes. It has no
+enrollment data, so the keep count protects a named golden there, not
+`pandora.toml`.
 Source
 collection runs separately from health checks and preserves live, fresh, and
 recent reusable snapshots. Run `pandora worker gc-sources` to collect manually.
