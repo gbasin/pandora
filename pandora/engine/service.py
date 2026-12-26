@@ -656,7 +656,9 @@ def cmd_reconcile(args):
 
 
 def cmd_expire_queued(args):
-    return emit({'ok': True, 'expired': waitlist.expire_overdue(args.root)})
+    from pandora.engine import overflow
+    return emit({'ok': True, 'expired': waitlist.expire_overdue(args.root),
+                 'relays_restarted': overflow.restart_dead_relays(args.root)})
 
 
 def cmd_gc_sources(args):
@@ -762,6 +764,8 @@ def cmd_golden(args):
 
 def cmd_supervise(args):
     result = runner.supervise(args.root, args.run)
+    if result is None:
+        return emit({'ok': True, 'run_id': args.run, 'relay_already_running': True})
     return emit({'ok': True, 'run_id': args.run, 'outcome': result['outcome']})
 
 

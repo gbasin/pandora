@@ -544,7 +544,10 @@ and live runs; deletion errors fail the command instead of reporting success.
 `pandora worker expire-queued` closes overdue single-run queue entries using
 the normal `queue-timeout` result, even when their detached waiters died. It
 holds the admission lock and does not touch admitted runs or parent-owned
-shards.
+shards. It also starts a new relay for a live Boat run whose relay has exited.
+Only a relay can collect that run's result and release its overflow claim. The
+timer's unit sets `KillMode=process`, so systemd leaves the relay running after
+the command ends.
 
 For unattended maintenance, run `scripts/install-worker-maintenance.sh BUNDLE
 ENGINE_ROOT` on the Linux worker as its worker user. Both paths must be absolute.
