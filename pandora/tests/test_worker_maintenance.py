@@ -90,6 +90,15 @@ class WorkerMaintenanceInstallerTest(unittest.TestCase):
         self.assertIn('OnCalendar=*-*-* 03:30:00 UTC',
                       (units / 'pandora-retain.timer').read_text())
 
+    def test_only_queue_expiry_leaves_the_relays_it_starts_running(self):
+        result = self.install()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        units = self.home / '.config/systemd/user'
+        self.assertIn('\nKillMode=process\n',
+                      (units / 'pandora-expire-queued.service').read_text())
+        for other in ('retain', 'gc-sources'):
+            self.assertNotIn('KillMode', (units / ('pandora-%s.service' % other)).read_text())
+
     def test_old_bundle_without_source_collection_is_rejected_before_writes(self):
         (self.bundle / 'pandora/engine/service.py').write_text(
             "import sys\nraise SystemExit(2 if 'gc-sources' in sys.argv else 0)\n")

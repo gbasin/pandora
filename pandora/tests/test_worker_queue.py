@@ -321,6 +321,7 @@ class PeriodicQueueExpiry(Engine):
         ledger.update(queued, queue_deadline=time.time() - 1, waiter_pid=99999999)
         result = self.call('expire-queued')
         self.assertEqual(result['expired'], [queued])
+        self.assertEqual(result['relays_restarted'], [])
         self.assertEqual(self.row(queued)['outcome'], 'infra_failed')
         evidence = json.loads(self.paths.result(queued).read_text())['evidence']
         self.assertEqual(evidence['cause'], 'queue-timeout')

@@ -11,6 +11,7 @@ import io
 import json
 import math
 import os
+import sqlite3
 import tempfile
 from pathlib import Path, PurePosixPath
 import tarfile
@@ -322,6 +323,40 @@ def receive(paths, ledger, run_id, raw, policy):
     return result
 
 
+def relay_running(paths, run_id):
+    """Whether a relay holds this attempt. Its lock says so; a pid can be reused."""
+    with (paths.attempt(run_id) / 'overflow-relay.lock').open('a') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+    return False
+
+
+def restart_dead_relays(root, *, now=None, grace=60):
+    """Start a relay for every live Boat attempt that has none.
+
+    A live attempt counts against `max_claims`, and only its relay can settle
+    it. An attempt claimed within `grace` seconds may still be starting its own.
+    """
+    paths = runner.Paths(root).ensure()
+    now = time.time() if now is None else now
+    restarted = []
+    with closing(Ledger(paths.ledger)) as ledger:
+        for listed in ledger.live():
+            if listed['destination'] != 'boat':
+                continue
+            run_id = listed['run_id']
+            with gate(paths.root):
+                row = ledger.get(run_id)
+                if (row['state'] == 'finished' or now - (row['admitted_at'] or 0) < grace
+                        or not paths.attempt(run_id).is_dir() or relay_running(paths, run_id)):
+                    continue
+                ledger.update(run_id, supervisor_pid=runner.spawn(paths.root, run_id))
+            restarted.append(run_id)
+    return restarted
+
+
 def supervise(root, run_id, *, broker=None, sleep=time.sleep):
     paths = runner.Paths(root).ensure()
     # Reconcile may start a second relay after a crash between spawn and PID
@@ -338,8 +373,8 @@ def supervise(root, run_id, *, broker=None, sleep=time.sleep):
         with closing(Ledger(paths.ledger)) as ledger:
             raw = None
             while True:
-                row = ledger.get(run_id)
                 try:
+                    row = ledger.get(run_id)
                     if row['state'] == 'finished' and paths.result(run_id).is_file():
                         broker.call(run_id, 'ack', method='POST', body=b'')
                         (paths.attempt(run_id) / 'overflow-ack.pending').unlink(missing_ok=True)
@@ -425,4 +460,10 @@ def supervise(root, run_id, *, broker=None, sleep=time.sleep):
                     # A network error is uncertainty, never permission to replay
                     # locally or fabricate a final result. Recovery keeps polling.
                     pass
+                except sqlite3.OperationalError as error:
+                    # Another process held the ledger past the busy timeout. An
+                    # index build did that on 2026-12-22, and two relays that
+                    # exited on it held their overflow claims for five days.
+                    if 'locked' not in str(error):
+                        raise
                 sleep(2)

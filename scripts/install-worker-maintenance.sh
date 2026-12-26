@@ -31,6 +31,7 @@ Environment=PYTHONPATH=$bundle
 WorkingDirectory=$bundle
 ExecStart=/usr/bin/python3 -m pandora.engine.service --root $engine_root $args
 TimeoutStartSec=30min
+$(if [ "$action" = expire-queued ]; then echo KillMode=process; fi)
 EOF
   cat > "$units/pandora-$action.timer" <<EOF
 [Unit]

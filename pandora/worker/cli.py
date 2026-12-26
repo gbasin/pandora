@@ -457,7 +457,8 @@ def add_parser(sub):
     node.set_defaults(func=cmd_pins)
 
     for name, help_text in (('reconcile', 'adopt or fail runs after a worker service restart'),
-                            ('expire-queued', 'expire overdue queued runs whose waiters may have died'),
+                            ('expire-queued', 'expire overdue queued runs whose waiters may have died, and '
+                             'restart the relay of a Boat run that lost it'),
                             ('retain', 'delete old attempt directories and collect unused source snapshots'),
                             ('gc-sources', 'collect unused source snapshots without retaining attempts'),
                             ('stats', 'the scheduler picture and outcome counts')):

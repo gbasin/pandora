@@ -641,7 +641,9 @@ def cmd_reconcile(args):
 
 
 def cmd_expire_queued(args):
-    return emit({'ok': True, 'expired': waitlist.expire_overdue(args.root)})
+    from pandora.engine import overflow
+    return emit({'ok': True, 'expired': waitlist.expire_overdue(args.root),
+                 'relays_restarted': overflow.restart_dead_relays(args.root)})
 
 
 def cmd_gc_sources(args):
