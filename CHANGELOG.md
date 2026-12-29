@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.3.35](https://github.com/gbasin/pandora/compare/v0.3.34...v0.3.35) (2026-12-29)
+
+
+### Bug Fixes
+
+* deliver an oversized Boat result without its browser traces ([#314](https://github.com/gbasin/pandora/issues/314)) ([6bea1ec](https://github.com/gbasin/pandora/commit/6bea1ec8fd0a59886e17b3c98b4534dd02751b8a))
+* give Boat VMs more time in the startup check and retry a failed one once ([#313](https://github.com/gbasin/pandora/issues/313)) ([401c593](https://github.com/gbasin/pandora/commit/401c5935992f9124e06439250011bfe9e792ae67))
+
 ## [0.3.34](https://github.com/gbasin/pandora/compare/v0.3.33...v0.3.34) (2026-12-29)
 
 
