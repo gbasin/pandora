@@ -28,6 +28,7 @@ verdict's `ok` is false if any of them is false, and `pandora worker provision`
 refuses to write `ready` when it is.
 """
 import json
+import os
 import shlex
 import socket
 import time
@@ -41,6 +42,27 @@ from ..executor.interface import DestroyIncomplete, Limits
 from ..executor.memtest import hog
 
 BUDGET_SECONDS = 240
+
+
+class Timing:
+    """How long the timed checks may take, for one kind of machine."""
+
+    def __init__(self, *, clone, oom, hog_wall, budget):
+        self.clone, self.oom, self.hog_wall, self.budget = clone, oom, hog_wall, budget
+
+
+# A permanent worker that slows down is a fault to look at, so its bounds are tight.
+WORKER = Timing(clone=2, oom=60, hog_wall=120, budget=BUDGET_SECONDS)
+# A Boat VM lives for one job on whatever host Boat picks. On slow ones the
+# watchdog still fires, but late: failed gates of December 2026 timed it from
+# 61 s right up to the 120 s wall, and clones at 2.1 to 4.3 s. What has to hold
+# there is that the checks work, not that they are quick.
+BOAT = Timing(clone=10, oom=300, hog_wall=300, budget=600)
+
+
+def timing_of(environ=os.environ):
+    """The bounds for this machine. Only the Boat broker sets its own URL."""
+    return BOAT if environ.get('PANDORA_BROKER_URL') else WORKER
 
 
 class Checks:
@@ -143,30 +165,31 @@ def usable_source(driver, toolchain, source):
 
 def run(root, *, journey=None, surfaces=None, source=None, hog_kind='file',
         floor_gib=4, quota_gib=1, keep=False, journey_argv=None, surfaces_argv=None,
-        driver=None, targets=None):
+        driver=None, targets=None, timing=None):
     """Return the verdict dictionary. Never raises for a failed check.
 
     `targets` is the derived plan: one entry per distinct toolchain an enrolled
     repository names, each with its toolchain dictionary, its source, and the
     journey and surface checks its own jobs make possible. Without it, the
     explicit `journey` / `surfaces` toolchain files are the targets.
+    `timing` defaults to the bounds for this machine (`timing_of`).
     """
     paths = Paths(root).ensure()
     with gc.canary_lock(paths.root, sweeping=False):
         return _run(paths, journey=journey, surfaces=surfaces, source=source,
                     hog_kind=hog_kind, floor_gib=floor_gib, quota_gib=quota_gib,
                     keep=keep, journey_argv=journey_argv, surfaces_argv=surfaces_argv,
-                    driver=driver, targets=targets)
+                    driver=driver, targets=targets, timing=timing or timing_of())
 
 
 def _run(paths, *, journey, surfaces, source, hog_kind, floor_gib, quota_gib, keep,
-         journey_argv, surfaces_argv, driver, targets):
+         journey_argv, surfaces_argv, driver, targets, timing):
     driver = driver or IncusDriver(root=paths.root)
     checks = Checks()
     instances = []
     if targets is None:
         targets = legacy_targets(journey, surfaces, source, journey_argv, surfaces_argv)
-    budget = BUDGET_SECONDS * max(1, len(targets))
+    budget = timing.budget * max(1, len(targets))
 
     def clone(toolchain, tag, limits, src):
         golden = driver.prepare(toolchain, source=src, log=lambda text: None)
@@ -174,7 +197,8 @@ def _run(paths, *, journey, surfaces, source, hog_kind, floor_gib, quota_gib, ke
                    'reused' if golden.reused else 'built in %.1fs' % golden.built_seconds)
         instance = driver.clone(golden, tag, limits=limits)
         instances.append(instance)
-        checks.add('clone %s under 2s' % tag, instance.clone_seconds < 2.0,
+        checks.add('clone %s under %ds' % (tag, timing.clone),
+                   instance.clone_seconds < timing.clone,
                    '%.2fs clone, %.2fs start' % (instance.clone_seconds, instance.start_seconds))
         driver.harden(instance, limits)
         return golden, instance
@@ -265,7 +289,8 @@ def _run(paths, *, journey, surfaces, source, hog_kind, floor_gib, quota_gib, ke
     # the verdict does not depend on what the repository put in /work.
     if proven:
         toolchain = proven[0]
-        limits = Limits(memory_mib=512, ceiling_mib=512, cpus_hint=1, wall_seconds=120)
+        limits = Limits(memory_mib=512, ceiling_mib=512, cpus_hint=1,
+                        wall_seconds=timing.hog_wall)
         try:
             _, instance = clone(toolchain, 'canary-oom', limits, None)
             mark = time.monotonic()
@@ -277,7 +302,8 @@ def _run(paths, *, journey, surfaces, source, hog_kind, floor_gib, quota_gib, ke
                        else '%s memory hog is killed as oom' % hog_kind,
                        result.outcome == 'oom',
                        json.dumps(evidence)[:300])
-            checks.add('oom verdict inside 60s', elapsed < 60, '%.1fs' % elapsed)
+            checks.add('oom verdict inside %ds' % timing.oom, elapsed < timing.oom,
+                       '%.1fs' % elapsed)
             checks.add('oom verdict carries evidence',
                        bool(evidence.get('reason')) and bool(evidence.get('events')),
                        evidence.get('reason', ''))

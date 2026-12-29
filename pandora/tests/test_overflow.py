@@ -344,6 +344,28 @@ class OverflowRouting(unittest.TestCase):
         self.assertIs(result['evidence']['broker']['dispatched'], False)
         self.assertEqual(calls, ['', 'cancel', '', 'ack'])
 
+    def test_only_a_failed_startup_check_proves_the_command_never_ran(self):
+        failed = {'ok': False, 'failures': 1, 'checks': [{'check': 'oom', 'ok': False}]}
+        for diagnostic, cause in ((failed, 'overflow-canary-failed'),
+                                  (dict(failed, ok=True), 'overflow-no-result'),
+                                  ({'reason': 'result-upload-failed'}, 'overflow-no-result'),
+                                  ({'ok': False}, 'overflow-no-result'),
+                                  (['ok'], 'overflow-no-result'),
+                                  (None, 'overflow-no-result')):
+            with self.subTest(diagnostic=diagnostic):
+                self.assertEqual(overflow.no_result_cause({'diagnostic': diagnostic}), cause)
+        self.claim()
+
+        class Fake:
+            def call(inner, run_id, action='', **kwargs):
+                return b'{}' if action else self.state(phase='finished', terminal=True,
+                                                       result_ready=False, diagnostic=failed)
+
+        result = overflow.supervise(self.paths.root, 'r-original', broker=Fake(),
+                                    sleep=lambda _: None)
+        self.assertEqual(result['outcome'], 'infra_failed')
+        self.assertEqual(result['evidence']['cause'], 'overflow-canary-failed')
+
     def test_dispatch_wait_runs_from_the_claim_not_the_queue_bound(self):
         # Claimed 10 s before the OVH queue bound (600) ends. The broker needs
         # 200 s to dispatch: the attempt waits for it instead of ending at 600.

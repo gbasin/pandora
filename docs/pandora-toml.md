@@ -356,6 +356,7 @@ runs locally.
 | `instance-lost` | yes | A fresh instance shares nothing with the lost one. |
 | `execution-failed` | yes | The host could not start or feed the command. |
 | `supervisor-gone` | yes | Says nothing about the input. |
+| `overflow-canary-failed` | yes | The Boat VM failed its startup check before the command ran. A retry never gets the same VM. |
 | `prepare-failed` | no | A golden that failed to build fails again, at minutes a try. |
 | `prepare-command-failed` | no | The transferred source preparation exited nonzero. The job did not start. |
 | `prepare-command-execution-failed` | no | The worker could not supervise the source preparation. |
