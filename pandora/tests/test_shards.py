@@ -676,6 +676,19 @@ class BatchQueueTest(unittest.TestCase):
         self.assertEqual(self.queue.release_dead(lambda rid: False, cap=2), ([1], []))
         self.assertEqual(self.queue.claim('rB')['testIds'], ['t1', 't2'])
 
+    def test_a_shard_killed_after_recording_a_batch_does_not_lose_it(self):
+        for _ in range(2):
+            spec = self.queue.claim('rA')
+            lease = self.dir / 'leased' / '000001.json'
+            held = lease.read_text()
+            if spec['attempt'] == 1:
+                self.queue.release_dead(lambda rid: True, cap=2)
+        self.queue.complete(1, 'rA', outcome='ok', report=True)
+        lease.write_text(held)
+        self.assertEqual(self.queue.release_dead(lambda rid: True, cap=2), ([], []))
+        self.assertEqual(self.queue.snapshot(),
+                         {'pending': [2], 'leased': [], 'done': [1], 'dead': []})
+
     def test_drained_needs_nothing_pending_and_nothing_leased(self):
         self.queue.claim('rA')
         self.assertFalse(self.queue.drained())
@@ -830,6 +843,7 @@ class QueueFanoutTest(FanoutHarness):
         self.arrange_queue(scripts={2: ['lost', 'lost']})
         result = self.parent(want=2)
         self.assertNotEqual(result['outcome'], 'passed')
+        self.assertIsNotNone(result['verification'], result['evidence'])
         self.assertEqual(result['verification']['dead_batches'], [2])
         self.assertEqual(sorted(result['verification']['missing']), ['t3', 't4'])
 

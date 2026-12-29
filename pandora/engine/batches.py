@@ -14,9 +14,9 @@ ordinary child run on the same host -- claims them first-free-first-served:
 
 The claim is an atomic rename; the rest of the protocol runs under a flock on
 `lock`. Every record is written aside and renamed into place, so `failed`, which
-reads without the lock, never sees half of one, and a crashed writer can leave
-at most a leased file that does not name its holder -- which the parent requeues
-like any other orphaned lease.
+reads without the lock, never sees half of one. A crashed writer can leave a
+leased file that does not name its holder, which the parent requeues like any
+other orphaned lease, or the lease of a batch already in `done`, which it drops.
 
 A shard that dies holding a batch leaves the lease. The parent's poll loop
 returns it to `pending` while its attempt count is under `batch_attempts`,
@@ -77,7 +77,7 @@ class Queue:
             seq = data['batch']
             mark = self.dir / 'attempts' / ('%06d' % seq)
             attempt = int(mark.read_text() or 0) + 1 if mark.exists() else 1
-            mark.write_text(str(attempt))
+            self._write(mark, attempt)
             data.update({'holder': holder, 'attempt': attempt})
             leased = self.dir / 'leased' / spec.name
             spec.rename(leased)
@@ -109,6 +109,9 @@ class Queue:
                 if holder is not None and not finished(holder):
                     continue
                 seq = data['batch']
+                if (self.dir / 'done' / lease.name).exists():
+                    lease.unlink()
+                    continue
                 mark = self.dir / 'attempts' / ('%06d' % seq)
                 attempts = int(mark.read_text() or 0) if mark.exists() else 0
                 if attempts < cap:
