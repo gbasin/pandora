@@ -18,6 +18,7 @@ import time
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 from pandora import cli
 from pandora.client import daemon as daemon_module
@@ -46,7 +47,7 @@ class CauseTable(unittest.TestCase):
     def test_only_the_transient_causes_are_retryable(self):
         self.assertEqual(sorted(cause for cause, (ok, _) in retry.CAUSES.items() if ok),
                          ['clone-failed', 'execution-failed', 'instance-lost',
-                          'supervisor-gone'])
+                          'overflow-canary-failed', 'supervisor-gone'])
 
     def test_an_unknown_cause_is_not_retried(self):
         self.assertFalse(retry.retryable('cosmic-ray')[0])
@@ -530,6 +531,47 @@ class DaemonRetry(DaemonCase):
                         last)
         self.assertEqual(len(result['attempts']), 2)
         self.assertFalse(self.marker.exists())
+
+    def test_a_boat_vm_that_failed_its_startup_check_is_retried_once(self):
+        unfit = dict(INFRA, evidence={'cause': 'overflow-canary-failed', 'broker': {
+            'terminal': True, 'result_ready': False,
+            'diagnostic': {'ok': False, 'checks': []}}})
+        RetryWorker.script = [unfit, PASS]
+        answer, result = self.run_unit()
+        self.assertEqual(answer.exit, 0)
+        self.assertEqual(result['retry'], {'retried': True, 'of': 'r1',
+                                           'cause': 'overflow-canary-failed'})
+
+        RetryWorker.script, RetryWorker.resubmitted = [unfit, dict(unfit, run_id='r2')], []
+        answer, result = self.run_unit()
+        self.assertEqual(answer.exit, 70)
+        self.assertEqual(len(RetryWorker.resubmitted), 1)
+        self.assertEqual(answer.err.rstrip().splitlines()[-1],
+                         b'pandora: hint: The Boat VM failed its startup check. '
+                         b'No tests ran. This was the retry.')
+        self.assertFalse(self.marker.exists(), 'a retry never runs locally')
+
+        # The first attempt ended another way, so "no tests ran" is not known of both.
+        RetryWorker.script, RetryWorker.resubmitted = [INFRA, dict(unfit, run_id='r2')], []
+        answer, result = self.run_unit()
+        self.assertIn(b'infrastructure failed on both attempts: r1 (clone-failed), then r2 '
+                      b'(overflow-canary-failed)', answer.err.rstrip().splitlines()[-1])
+        self.assertNotIn(b'No tests ran', answer.err)
+
+    def test_a_retry_forgets_where_the_first_attempt_ran(self):
+        # The first attempt went to Boat. The second stays on the worker.
+        states = [{'state': 'running', 'destination': 'boat'}, {'state': 'running'}]
+
+        def follow(worker, run_id, *, on_status=None, **kwargs):
+            on_status(dict(states.pop(0), ok=True))
+            return dict(RetryWorker.script.pop(0)), 0
+
+        RetryWorker.script = [INFRA, PASS]
+        with mock.patch.object(RetryWorker, 'follow', follow):
+            answer, result = self.run_unit()
+        meta = json.loads((self.state / 'runs' / answer.accepted['run'] / 'meta.json').read_text())
+        self.assertIsNone(meta['destination'])
+        self.assertEqual([item['destination'] for item in result['attempts']], ['boat', None])
 
     def test_output_that_reached_the_caller_forbids_the_retry(self):
         RetryWorker.script = [INFRA]

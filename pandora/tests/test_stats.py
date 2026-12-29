@@ -119,6 +119,13 @@ class Build(unittest.TestCase):
             (folder / 'result.json').write_text(json.dumps(result))
         self.assertEqual(stats.build(self.state.root)['overflow'],
                          {'runs': 2, 'dispatch_timeouts': 1})
+        # A run whose retry stayed on the worker was still sent to Boat once.
+        folder = self.state.root / 'runs' / 'r3'
+        result = json.loads((folder / 'result.json').read_text())
+        result['attempts'] = [{'cause': 'overflow-canary-failed', 'destination': 'boat'},
+                              {'cause': None, 'destination': None}]
+        (folder / 'result.json').write_text(json.dumps(result))
+        self.assertEqual(stats.build(self.state.root)['overflow']['runs'], 3)
 
     def test_passthrough_is_grouped_and_worst_first(self):
         report = stats.build(self.state.root)

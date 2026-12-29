@@ -2592,7 +2592,7 @@ class Daemon:
         """
         go, cause, why = self.retry_verdict(run, plan, result)
         attempt = {'remote': run.remote, 'outcome': result.get('outcome') if isinstance(
-            result, dict) else None, 'cause': cause,
+            result, dict) else None, 'cause': cause, 'destination': run.destination,
             'cli_exit': result.get('cli_exit') if isinstance(result, dict) else None,
             'wall_seconds': result.get('wall_seconds') if isinstance(result, dict) else None}
         if go:
@@ -2607,6 +2607,8 @@ class Daemon:
                 run.attempts.append(attempt)
                 run.restart_remote(submission.run_id)
                 run.phase = None
+                # The retry is placed afresh: it may stay on the worker.
+                run.destination = None
                 run.save()
                 return True
         if run.attempts:
@@ -2639,7 +2641,8 @@ class Daemon:
             result['outcome'] in ('infra_failed', 'cancelled')
             and broker.get('terminal') is True
             and (cause == 'overflow-result-rejected'
-                 or (cause == 'overflow-no-result' and broker.get('result_ready') is False)))
+                 or (cause in ('overflow-no-result', 'overflow-canary-failed')
+                     and broker.get('result_ready') is False)))
         if dispatch_timeout or overflow_without_result:
             if result['outcome'] == 'infra_failed':
                 if dispatch_timeout:
@@ -2648,6 +2651,13 @@ class Daemon:
                         result['hint'] += ' No tests ran.'
                 elif cause == 'overflow-result-rejected':
                     result['hint'] = 'The primary worker rejected the Boat result archive.'
+                elif cause == 'overflow-canary-failed':
+                    # Said of every attempt, or not at all: a first attempt that
+                    # ended another way keeps the hint `retry` gave both.
+                    if all(item['cause'] == cause for item in run.attempts):
+                        result['hint'] = 'The Boat VM failed its startup check. No tests ran.'
+                        if run.attempts:
+                            result['hint'] += ' This was the retry.'
                 else:
                     diagnostic = broker.get('diagnostic')
                     reason = diagnostic.get('reason') if isinstance(diagnostic, dict) else None

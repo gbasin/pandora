@@ -65,6 +65,8 @@ CAUSES = {
                              'retry joins the same queue'),
     'overflow-dispatch-timeout': (False, 'the Boat dispatch wait expired, and a retry '
                                          'joins the same queue'),
+    'overflow-canary-failed': (True, 'the Boat VM failed its startup check, so nothing of the '
+                                     'command ran, and a retry never gets the same VM'),
     'overflow-no-result': (False, 'the Boat VM may have finished the command without '
                                   'delivering its result'),
     'overflow-result-rejected': (False, 'the Boat result failed verification and '

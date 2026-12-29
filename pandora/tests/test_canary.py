@@ -251,6 +251,55 @@ class CanaryRun(unittest.TestCase):
         return enrolled.canary_targets([('acme', self.config)], engine_root='/e',
                                        source=source)
 
+    def test_a_slow_boat_vm_passes_where_a_slow_worker_fails(self):
+        from unittest import mock
+
+        class Slow(FakeDriver):
+            wall = None
+
+            def clone(self, golden, tag, limits=None):
+                return Instance(name=tag, run_id=tag, golden=golden.name, clone_seconds=4.3)
+
+            def execute(self, instance, argv, env=None, cwd=None, limits=None):
+                if instance.name == 'canary-oom':
+                    self.wall = limits.wall_seconds
+                    clock[0] += 118
+                return super().execute(instance, argv, env=env, cwd=cwd, limits=limits)
+
+        for environ, wall, failed in (
+                ({}, 120, {'clone canary-oom under 2s', 'oom verdict inside 60s'}),
+                ({'PANDORA_BROKER_URL': 'https://broker'}, 300, set())):
+            clock, driver = [1000.0], Slow()
+            with self.subTest(environ=environ), \
+                    mock.patch.dict(os.environ, environ), \
+                    mock.patch.object(canary.time, 'monotonic', lambda: clock[0]):
+                driver.built.add(driver.golden_name(canary.toolchain_of(
+                    self.targets(self.missing)[0]['toolchain'])))
+                verdict = canary.run(self.root, targets=self.targets(self.missing),
+                                     driver=driver)
+                names = {row['check'] for row in verdict['checks'] if not row['ok']}
+                self.assertEqual(driver.wall, wall)
+                self.assertEqual(verdict['ok'], not failed, names)
+                self.assertLessEqual(failed, names)
+
+    def test_a_boat_vm_whose_watchdog_never_fires_still_fails(self):
+        from unittest import mock
+
+        class Stuck(FakeDriver):
+            def execute(self, instance, argv, env=None, cwd=None, limits=None):
+                if instance.name == 'canary-oom':
+                    return Result(exit_code=-9, outcome='timeout', seconds=300.0, usage=Usage(),
+                                  evidence={'reason': 'wall'})
+                return super().execute(instance, argv, env=env, cwd=cwd, limits=limits)
+
+        driver = Stuck()
+        driver.built.add(driver.golden_name(canary.toolchain_of(
+            self.targets(self.missing)[0]['toolchain'])))
+        with mock.patch.dict(os.environ, {'PANDORA_BROKER_URL': 'https://broker'}):
+            verdict = canary.run(self.root, targets=self.targets(self.missing), driver=driver)
+        self.assertFalse(verdict['ok'])
+        self.assertIn('file-cache thrash is killed as oom', verdict['reason'])
+
     def test_quota_error_before_dd_summary_is_not_discarded(self):
         # GNU dd reports a refused write before the records/byte summaries.
         # Execute the actual probe shell rather than mocking its final output.

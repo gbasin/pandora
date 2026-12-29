@@ -1,5 +1,5 @@
 """Primary-worker ownership and custody recovery, with real ledger/files."""
-from contextlib import closing
+from contextlib import closing, redirect_stdout
 import copy
 import io
 import json
@@ -353,6 +353,40 @@ class OverflowRouting(unittest.TestCase):
         self.assertEqual(result['evidence']['cause'], 'overflow-dispatch-timeout')
         self.assertIs(result['evidence']['broker']['dispatched'], False)
         self.assertEqual(calls, ['', 'cancel', '', 'ack'])
+
+    def test_only_a_failed_startup_check_proves_the_command_never_ran(self):
+        failed = {'ok': False, 'failures': 1, 'checks': [{'check': 'oom', 'ok': False}]}
+        for diagnostic, cause in ((failed, 'overflow-canary-failed'),
+                                  (dict(failed, ok=True), 'overflow-no-result'),
+                                  ({'reason': 'result-upload-failed'}, 'overflow-no-result'),
+                                  ({'ok': False}, 'overflow-no-result'),
+                                  (['ok'], 'overflow-no-result'),
+                                  (None, 'overflow-no-result')):
+            with self.subTest(diagnostic=diagnostic):
+                self.assertEqual(overflow.no_result_cause({'diagnostic': diagnostic}), cause)
+        self.claim()
+
+        class Fake:
+            def call(inner, run_id, action='', **kwargs):
+                return b'{}' if action else self.state(phase='finished', terminal=True,
+                                                       result_ready=False, diagnostic=failed)
+
+        result = overflow.supervise(self.paths.root, 'r-original', broker=Fake(),
+                                    sleep=lambda _: None)
+        self.assertEqual(result['outcome'], 'infra_failed')
+        self.assertEqual(result['evidence']['cause'], 'overflow-canary-failed')
+
+        # The retry carries the whole request, so it can overflow in its turn.
+        with patch.object(runner, 'spawn', return_value=1), redirect_stdout(io.StringIO()) as out:
+            service.main(['--root', str(self.paths.root), 'resubmit', '--run', 'r-original',
+                          '--request-id', 'request-original:retry', '--client', 'owner'])
+        retry = json.loads(out.getvalue())['run_id']
+        self.ledger.update(retry, state='queued', queued_at=100, queue_deadline=600)
+        self.assertTrue(overflow.claim_if_eligible(self.paths, self.ledger,
+                                                   self.ledger.get(retry), now=120))
+        packet = overflow.packet_of(self.paths, self.ledger.get(retry))
+        self.assertEqual((packet['run_id'], packet['manifest']), (retry, self.manifest))
+        self.assertTrue(overflow.input_archive(self.paths, self.ledger.get(retry)))
 
     def test_dispatch_wait_runs_from_the_claim_not_the_queue_bound(self):
         # Claimed 10 s before the OVH queue bound (600) ends. The broker needs

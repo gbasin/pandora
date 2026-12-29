@@ -92,6 +92,12 @@ It skips artifact retrieval and says no tests ran only when the broker confirms
 the task was never dispatched. The run does not fall back to the local lane: a
 busy pool, like a busy worker, is not a reason to run the job on the Mac.
 
+Each Boat VM runs the worker canary before the command. Boat hosts vary in
+speed and cannot be chosen, so the canary's timed checks have looser bounds
+there than on the primary worker (`canary.BOAT`). If a check still fails,
+nothing of the command ran: the attempt ends as `overflow-canary-failed`, and
+the client resubmits it once. The retry joins the worker queue like any run.
+
 The broker keeps source until primary acknowledgement and keeps acknowledged
 results/logs for seven days. Identity tombstones remain. Primary retention keeps
 unacknowledged custody records and reconciliation repairs a missing local result

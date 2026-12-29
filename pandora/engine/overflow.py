@@ -373,6 +373,20 @@ def restart_dead_relays(root, *, now=None, grace=60):
     return restarted
 
 
+def no_result_cause(state):
+    """Why a terminal attempt has no result, as far as the broker can prove it.
+
+    The worker's diagnostic is its startup check when it never got further. It
+    runs the command only after that check passes, so a failed one means nothing
+    of the command ran. Any other ending leaves that open.
+    """
+    diagnostic = state.get('diagnostic')
+    if (isinstance(diagnostic, dict) and diagnostic.get('ok') is False
+            and isinstance(diagnostic.get('checks'), list)):
+        return 'overflow-canary-failed'
+    return 'overflow-no-result'
+
+
 def supervise(root, run_id, *, broker=None, sleep=time.sleep):
     paths = runner.Paths(root).ensure()
     # Reconcile may start a second relay after a crash between spawn and PID
@@ -456,7 +470,7 @@ def supervise(root, run_id, *, broker=None, sleep=time.sleep):
                         (paths.attempt(run_id) / 'overflow-ack.pending').unlink(missing_ok=True)
                         return result
                     if state.get('terminal'):
-                        evidence = {'cause': 'overflow-no-result', 'broker': state}
+                        evidence = {'cause': no_result_cause(state), 'broker': state}
                         if failure.exists():
                             recorded = json.loads(failure.read_text())
                             if recorded.get('cause') in (

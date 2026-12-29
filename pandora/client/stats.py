@@ -84,7 +84,8 @@ def result_summary(result):
                             if key in durations}
     summary['evidence'] = {'cause': (result.get('evidence') or {}).get('cause')}
     attempts = result.get('attempts') or []
-    summary['attempts'] = [{'cause': attempts[0].get('cause')}] if attempts else []
+    summary['attempts'] = [{'cause': item.get('cause'), 'destination': item.get('destination')}
+                           for item in attempts]
     flaky = result.get('flaky') or {}
     summary['flaky'] = {'order': bool(flaky.get('order')),
                         'shard_count': len(flaky.get('shards') or [])}
@@ -190,7 +191,8 @@ def build(state, *, since=None, worker=None, pause=None, local=None, window=None
         if ((result.get('evidence') or {}).get('cause') == 'queue-timeout'
                 or (meta.get('refusal') or {}).get('cause') == 'queue-timeout'):
             queue_timeouts += 1
-        if meta.get('destination') == 'boat':
+        attempts = result.get('attempts') or meta.get('attempts') or []
+        if 'boat' in [meta.get('destination')] + [item.get('destination') for item in attempts]:
             overflow['runs'] += 1
             if (result.get('evidence') or {}).get('cause') == 'overflow-dispatch-timeout':
                 overflow['dispatch_timeouts'] += 1
@@ -201,7 +203,6 @@ def build(state, *, since=None, worker=None, pause=None, local=None, window=None
             oom += 1
         if result.get('drifted'):
             drift['failed' if result.get('drift') == 'fail' else 'warned'] += 1
-        attempts = result.get('attempts') or meta.get('attempts') or []
         if attempts:
             # One caller-visible run, several attempts; counted once, as a run
             # that was retried, and as recovered if its last attempt reached a
