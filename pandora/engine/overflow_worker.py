@@ -13,6 +13,7 @@ import re
 import shutil
 import tempfile
 import time
+import zlib
 
 from ..errors import SnapshotError
 from ..snapshot import freeze
@@ -23,8 +24,7 @@ from .service import WORKER_ONLY
 
 
 # The worker uploads one archive through a proxy that refuses a body over 100 MB,
-# whatever the broker would accept. Sizes are taken before compression, which
-# saves nothing on the archives and images that fill a large result.
+# whatever the broker would accept.
 DELIVERABLE_BYTES = 90 * 1024 * 1024
 # Recordings of what a browser did. A person may read one after a failure, and no
 # later step takes one as input, so a verdict without them is still a whole verdict.
@@ -143,53 +143,73 @@ def finished_result(paths, ledger, run_id, request):
     return result
 
 
+def compressed_bytes(path):
+    """What `path` adds to the archive, for a file that may be mostly text."""
+    packer, total = zlib.compressobj(1), 0
+    with path.open('rb') as stream:
+        while chunk := stream.read(1024 * 1024):
+            total += len(packer.compress(chunk))
+    return total + len(packer.flush())
+
+
 def shed_traces(paths, run_id, declared):
     """Drop browser traces, largest first, until the result can be delivered.
 
-    A result too large to upload loses its verdict and log with it. Nothing but
-    a trace is ever dropped: an oversized result that is something else still
-    fails in delivery. A trace that is itself a declared output stays too. The
-    result names what is gone, the client says so, and a note takes the traces'
-    place, so a declared directory that held nothing else still comes home.
+    A result too large to upload loses its verdict and log with it. Only traces
+    and Playwright's own scratch folder are ever dropped: an oversized result
+    that is something else still fails in delivery, and a declared output is
+    never dropped by itself. The result names what is gone, the client says so,
+    and a note takes the traces' place, so a declared directory that held
+    nothing else still comes home.
     """
     outputs = paths.attempt(run_id) / 'outputs'
-    sizes, traces = {}, {}
+    declared = [str(PurePosixPath(name)) for name in declared]
+    rest, traces = [paths.log(run_id)], {}
     for path in outputs.rglob('*'):
-        if path.is_symlink() or not path.is_file():
+        if path.is_symlink():
+            return  # Delivery refuses any link, so nothing dropped here would help.
+        if not path.is_file():
             continue
-        sizes[path] = path.stat().st_size
         parts = path.relative_to(outputs).parts
         folder = next((index for index, part in enumerate(parts[:-1])
                        if part.startswith(UNFINISHED_TRACES)), None)
-        if folder is not None:
-            unit = outputs.joinpath(*parts[:folder + 1])
-        elif TRACE.fullmatch(path.name) and str(path.relative_to(outputs)) not in declared:
-            unit = path
+        unit = '/'.join(parts if folder is None else parts[:folder + 1])
+        if ((folder is None and not TRACE.fullmatch(path.name))
+                or any(name == unit or name.startswith(unit + '/') for name in declared)):
+            rest.append(path)
         else:
-            continue
-        traces[unit] = traces.get(unit, 0) + sizes[path]
-    total = sum(sizes.values()) + paths.log(run_id).stat().st_size
-    dropped = []
-    for unit, size in sorted(traces.items(), key=lambda item: (-item[1], str(item[0]))):
+            traces[unit] = traces.get(unit, 0) + path.stat().st_size
+    if sum(path.stat().st_size for path in rest) + sum(traces.values()) <= DELIVERABLE_BYTES:
+        return
+    fixed = sum(compressed_bytes(path) for path in rest)
+    if fixed > DELIVERABLE_BYTES:
+        return  # Too large without any trace.
+    total, dropped = fixed + sum(traces.values()), []
+    for unit, size in sorted(traces.items(), key=lambda item: (-item[1], item[0])):
         if total <= DELIVERABLE_BYTES:
             break
-        if unit.is_dir():
-            shutil.rmtree(unit)
-        else:
-            unit.unlink()
         total -= size
-        dropped.append({'path': str(unit.relative_to(outputs)), 'bytes': size})
-    if dropped:
-        for name in declared:
-            gone = [item for item in dropped if item['path'].startswith(name.rstrip('/') + '/')]
-            if gone:
-                (outputs / name).mkdir(parents=True, exist_ok=True)
-                (outputs / name / DROPPED_NOTE).write_text(
-                    'This Boat result was too large to send, so these traces were dropped:\n'
-                    + ''.join('%s (%d bytes)\n' % (item['path'], item['bytes']) for item in gone))
-        result = json.loads(paths.result(run_id).read_text())
-        result['dropped_traces'] = dropped
-        atomic_json(paths.result(run_id), result)
+        dropped.append({'path': unit, 'bytes': size})
+    if not dropped:
+        return
+    # Recorded first: an interruption may leave a listed trace behind, but never
+    # an unexplained gap.
+    result = json.loads(paths.result(run_id).read_text())
+    result['dropped_traces'] = dropped
+    atomic_json(paths.result(run_id), result)
+    for name in declared:
+        gone = [item for item in dropped if name == '.' or item['path'].startswith(name + '/')]
+        if gone:
+            (outputs / name / DROPPED_NOTE).write_text(
+                'The Boat result of run %s was too large to send, so these traces were\n'
+                'discarded. A file here with one of these names is from another run.\n' % run_id
+                + ''.join('%s (%d bytes)\n' % (item['path'], item['bytes']) for item in gone))
+    for item in dropped:
+        path = outputs / item['path']
+        if path.is_dir():
+            shutil.rmtree(path)
+        else:
+            path.unlink()
 
 
 def execute(packet, *, source, root, allowed, supervise=None):

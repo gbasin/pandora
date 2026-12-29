@@ -114,56 +114,93 @@ class OverflowWorkerTest(unittest.TestCase):
         self.assertEqual(result, self.execute())
         self.assertEqual(self.fake.call_count, 1)
 
-    def finish_with(self, files):
+    def finish_with(self, files, log=b'', links=()):
+        """Run with these output sizes, incompressible unless the name ends in .txt."""
         def finish(root, run_id):
             result = self.finish(root, run_id)
+            attempt = root / 'runs' / run_id
+            (attempt / 'log').write_bytes(log)
             for name, size in files.items():
-                path = root / 'runs' / run_id / 'outputs' / name
+                path = attempt / 'outputs' / name
                 path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_bytes(b'x' * size)
+                path.write_bytes(b'x' * size if name.endswith('.txt') else os.urandom(size))
+            for name, target in links:
+                (attempt / 'outputs' / name).symlink_to(target)
             return result
         self.fake.side_effect = finish
-        with patch.object(worker, 'DELIVERABLE_BYTES', 1000):
+        with patch.object(worker, 'DELIVERABLE_BYTES', 10000):
             result = self.execute()
-        outputs = self.root / 'runs' / self.packet['run_id'] / 'outputs'
-        kept = {str(path.relative_to(outputs)) for path in outputs.rglob('*') if path.is_file()}
         self.assertEqual(result, self.execute(), 'a duplicate returns the same result')
-        return result, kept
+        return result, self.kept()
+
+    def kept(self):
+        outputs = self.root / 'runs' / self.packet['run_id'] / 'outputs'
+        return {str(path.relative_to(outputs)) for path in outputs.rglob('*') if path.is_file()}
 
     def test_a_result_that_fits_keeps_its_traces(self):
-        files = {'reports/a-trace.zip': 600, 'reports/stack.log': 300}
+        files = {'reports/a-trace.zip': 6000, 'reports/stack.log': 3000}
         result, kept = self.finish_with(files)
         self.assertNotIn('dropped_traces', result)
         self.assertEqual(kept, set(files))
 
+    def test_text_that_compresses_away_costs_no_trace(self):
+        files = {'reports/a-trace.zip': 6000, 'reports/page.txt': 50000}
+        result, kept = self.finish_with(files, log=b'same line\n' * 9000)
+        self.assertNotIn('dropped_traces', result)
+        self.assertEqual(kept, set(files))
+
+    def test_the_log_counts_toward_the_size(self):
+        result, _ = self.finish_with({'reports/a-trace.zip': 6000}, log=os.urandom(5000))
+        self.assertEqual(result['dropped_traces'],
+                         [{'path': 'reports/a-trace.zip', 'bytes': 6000}])
+
     def test_an_oversized_result_drops_only_the_largest_traces_it_must(self):
         result, kept = self.finish_with({
-            'reports/a-buyer-trace.zip': 500, 'reports/t/trace.zip': 400,
-            'reports/.playwright-artifacts-1/traces/x.network': 900,
-            'reports/.playwright-artifacts-1/traces/resources/y.jpeg': 900,
-            'reports/stack.log': 450, 'reports/bundle.zip': 100})
+            'reports/a-buyer-trace.zip': 5000, 'reports/t/trace.zip': 4000,
+            'reports/.playwright-artifacts-1/traces/x.network': 9000,
+            'reports/.playwright-artifacts-1/traces/resources/y.jpeg': 9000,
+            'reports/stack.log': 4500, 'reports/bundle.zip': 1000})
         self.assertEqual(result['outcome'], 'passed')
         self.assertEqual(result['dropped_traces'],
-                         [{'path': 'reports/.playwright-artifacts-1', 'bytes': 1800},
-                          {'path': 'reports/a-buyer-trace.zip', 'bytes': 500}])
+                         [{'path': 'reports/.playwright-artifacts-1', 'bytes': 18000},
+                          {'path': 'reports/a-buyer-trace.zip', 'bytes': 5000}])
         self.assertEqual(kept, {'reports/t/trace.zip', 'reports/stack.log', 'reports/bundle.zip',
                                 'reports/traces-dropped.txt'})
 
-    def test_an_oversized_result_that_is_not_traces_is_left_whole(self):
-        files = {'reports/bundle.zip': 2000, 'reports/backtrace.zip': 2000}
+    def test_a_result_too_large_without_its_traces_is_left_whole(self):
+        files = {'reports/bundle.zip': 20000, 'reports/backtrace.zip': 20000,
+                 'reports/a-trace.zip': 20000}
         result, kept = self.finish_with(files)
         self.assertNotIn('dropped_traces', result)
         self.assertEqual(kept, set(files))
 
     def test_a_directory_of_only_traces_still_comes_home(self):
-        _, kept = self.finish_with({'reports/trace.zip': 2000})
+        _, kept = self.finish_with({'reports/trace.zip': 20000})
         self.assertEqual(kept, {'reports/traces-dropped.txt'})
 
     def test_a_trace_that_is_a_declared_output_is_kept(self):
-        self.packet['request']['plan']['outputs'][0]['paths'] = ['reports/trace.zip']
-        result, kept = self.finish_with({'reports/trace.zip': 2000})
+        paths = ['./reports/trace.zip', 'reports/.playwright-artifacts-1/videos/']
+        self.packet['request']['plan']['outputs'][0]['paths'] = paths
+        files = {'reports/trace.zip': 4000, 'reports/.playwright-artifacts-1/videos/a.webm': 4000,
+                 'reports/b-trace.zip': 9000}
+        result, kept = self.finish_with(files)
+        self.assertEqual([item['path'] for item in result['dropped_traces']],
+                         ['reports/b-trace.zip'])
+        self.assertEqual(kept, set(files) - {'reports/b-trace.zip'})
+
+    def test_a_link_in_the_outputs_leaves_everything_alone(self):
+        result, kept = self.finish_with(
+            {'reports/a-trace.zip': 20000},
+            links=[('reports/traces-dropped.txt', '../../result.json')])
         self.assertNotIn('dropped_traces', result)
-        self.assertEqual(kept, {'reports/trace.zip'})
+        self.assertIn('reports/a-trace.zip', kept)
+
+    def test_an_interruption_never_hides_a_dropped_trace(self):
+        with patch.object(Path, 'unlink', side_effect=OSError('interrupted')), \
+                self.assertRaises(OSError):
+            self.finish_with({'reports/a-trace.zip': 20000})
+        self.assertEqual([item['path'] for item in self.execute()['dropped_traces']],
+                         ['reports/a-trace.zip'])
 
     def test_supervisor_return_does_not_prove_completion_or_result_existence(self):
         self.fake.side_effect = None

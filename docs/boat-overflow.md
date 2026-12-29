@@ -114,7 +114,7 @@ preserve offsets with a fixed 64 MiB prefix; final collection includes the full
 log within the archive limit.
 
 The proxy in front of the controller refuses a body over 100 MB, below the
-archive cap. When a result is over 90 MiB, the worker drops browser traces
+archive cap. When a result would be over 90 MiB, the worker drops browser traces
 (`trace.zip`, `*-trace.zip` and `.playwright-artifacts-*`), largest first, until
 it fits. It never drops anything else, so an oversized result without traces
 still fails in delivery. `dropped_traces` in the result lists what is gone,
