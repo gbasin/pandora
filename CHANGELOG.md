@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.3.34](https://github.com/gbasin/pandora/compare/v0.3.33...v0.3.34) (2026-12-29)
+
+
+### Features
+
+* collect unused goldens nightly and warn when container starts are slow ([#305](https://github.com/gbasin/pandora/issues/305)) ([0a97e9a](https://github.com/gbasin/pandora/commit/0a97e9a9d627dcfac3fa1615f1844bc9e7dc1eaa))
+
+
+### Bug Fixes
+
+* **overflow:** keep Boat relays through a locked ledger and restart dead ones ([#308](https://github.com/gbasin/pandora/issues/308)) ([a729af0](https://github.com/gbasin/pandora/commit/a729af0ce1d4a5b16cd284af02108819abeec317))
+* **shards:** never read a batch record while it is being written ([#312](https://github.com/gbasin/pandora/issues/312)) ([f32f613](https://github.com/gbasin/pandora/commit/f32f6136f3546ee1c1621dfffdab0565b62ca6ec))
+* **worker:** keep gc and the canary from overlapping ([#311](https://github.com/gbasin/pandora/issues/311)) ([002ebce](https://github.com/gbasin/pandora/commit/002ebce5acfe807fcbd64d2bbe1df7fd9ea83f75))
+
 ## [0.3.33](https://github.com/gbasin/pandora/compare/v0.3.32...v0.3.33) (2026-12-23)
 
 
