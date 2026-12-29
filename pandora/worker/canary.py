@@ -35,7 +35,7 @@ from pathlib import Path
 
 from ..engine import pinning, turbocache
 from ..engine.runner import Paths, toolchain_of
-from . import goldens as golden_index
+from . import gc, goldens as golden_index
 from ..executor.incus import IncusDriver
 from ..executor.interface import DestroyIncomplete, Limits
 from ..executor.memtest import hog
@@ -152,6 +152,15 @@ def run(root, *, journey=None, surfaces=None, source=None, hog_kind='file',
     explicit `journey` / `surfaces` toolchain files are the targets.
     """
     paths = Paths(root).ensure()
+    with gc.canary_lock(paths.root, sweeping=False):
+        return _run(paths, journey=journey, surfaces=surfaces, source=source,
+                    hog_kind=hog_kind, floor_gib=floor_gib, quota_gib=quota_gib,
+                    keep=keep, journey_argv=journey_argv, surfaces_argv=surfaces_argv,
+                    driver=driver, targets=targets)
+
+
+def _run(paths, *, journey, surfaces, source, hog_kind, floor_gib, quota_gib, keep,
+         journey_argv, surfaces_argv, driver, targets):
     driver = driver or IncusDriver(root=paths.root)
     checks = Checks()
     instances = []
