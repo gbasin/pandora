@@ -55,8 +55,11 @@ The receipt is the point. A sweep that prints "cleaned up" and nothing else is
 indistinguishable from a sweep that deleted a golden somebody was about to use.
 """
 import calendar
+from contextlib import contextmanager
 from datetime import datetime, timezone
+import fcntl
 import json
+import sys
 import time
 from pathlib import Path
 
@@ -64,6 +67,29 @@ from ..engine.ledger import LIVE, Ledger
 from ..engine.runner import Paths
 from ..executor.interface import DestroyIncomplete, Instance
 from . import goldens as golden_index
+
+
+@contextmanager
+def canary_lock(root, *, sweeping):
+    """Keep a sweep and a canary apart. Yields False when a sweep must not run.
+
+    A canary's instances and goldens have no ledger row, so to a sweep they
+    look leaked. The canary holds this for as long as it runs, and waits for a
+    sweep or another canary, whose instances would have the same names. A sweep
+    never waits: a canary takes minutes. The kernel drops the lock when its
+    holder dies, so a killed canary's leftovers are still collected.
+    """
+    with (Path(root) / 'canary.lock').open('a') as handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            if sweeping:
+                yield False
+                return
+            print('canary: waiting for a gc or another canary to finish',
+                  file=sys.stderr, flush=True)
+            fcntl.flock(handle, fcntl.LOCK_EX)
+        yield True
 
 
 def live_run_instances(paths):
@@ -216,7 +242,10 @@ def sweep(root, driver, *, keep=2, dry_run=False, protect=None, enrolled=None,
     whose age cannot be read is kept when `unused` is set.
 
     `goldens_only` skips the leaked instances and volumes. An unattended sweep
-    uses it: a canary's instances have no ledger row, so they look leaked.
+    uses it.
+
+    While a canary or another sweep runs, nothing is swept and the receipt says so
+    (`canary_lock`).
     """
     paths = Paths(root)
     protect = dict(protect or {})
@@ -224,6 +253,18 @@ def sweep(root, driver, *, keep=2, dry_run=False, protect=None, enrolled=None,
     repos = None if repos is None else set(repos)
     drop = set(drop or ())
     started = time.monotonic()
+    with canary_lock(paths.root, sweeping=True) as free:
+        if not free:
+            return aborted(driver, started, keep, dry_run, protect, enrolled, repos,
+                           drop, orphan_grace, unused, goldens_only, 'canary.lock',
+                           'a canary or another sweep is running, so nothing was swept; '
+                           'run gc again when it finishes')
+        return _sweep(paths, driver, started, keep, dry_run, protect, enrolled, repos,
+                      drop, orphan_grace, unused, goldens_only)
+
+
+def _sweep(paths, driver, started, keep, dry_run, protect, enrolled, repos, drop,
+           orphan_grace, unused, goldens_only):
     # One read of the attempts for both: see `goldens.live_state`.
     protected, unsettled = golden_index.live_state(paths)
     removed, kept, failed = [], [], []
@@ -234,7 +275,7 @@ def sweep(root, driver, *, keep=2, dry_run=False, protect=None, enrolled=None,
         # listing that failed names nothing, so without this every volume in
         # the pool would read as leaked (#88). Abort before anything is touched.
         return aborted(driver, started, keep, dry_run, protect, enrolled, repos,
-                       drop, orphan_grace, unused, goldens_only,
+                       drop, orphan_grace, unused, goldens_only, 'incus list',
                        'incus list failed, so nothing was swept: %s' % error)
 
     # 1. leaked run instances. The ledger is read after the listing: a run's row
@@ -439,7 +480,7 @@ def sweep(root, driver, *, keep=2, dry_run=False, protect=None, enrolled=None,
 
 
 def aborted(driver, started, keep, dry_run, protect, enrolled, repos, drop,
-            orphan_grace, unused, goldens_only, reason):
+            orphan_grace, unused, goldens_only, blocker, reason):
     """The receipt of a sweep that removed nothing because it could not look."""
     try:
         pool = driver.pool_usage()
@@ -455,8 +496,8 @@ def aborted(driver, started, keep, dry_run, protect, enrolled, repos, drop,
             'unused_hours': unused / 3600, 'goldens_only': bool(goldens_only),
             'at': time.time(), 'seconds': round(time.monotonic() - started, 2),
             'removed': [], 'kept': [],
-            'failed': [{'kind': 'listing', 'name': 'incus list', 'removed': False,
-                        'why': reason}],
+            'failed': [{'kind': 'listing' if blocker == 'incus list' else 'lock',
+                        'name': blocker, 'removed': False, 'why': reason}],
             'freed_bytes': 0, 'freed_bytes_basis': 'exclusive_before_delete', 'pool': pool}
 
 

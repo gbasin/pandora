@@ -5,11 +5,14 @@ the enrolled `pandora.toml` ran on. These pin down the derivation: the golden
 it proves is the one a routed run would build, and the journey it runs is the
 journey job's own argv.
 """
+import contextlib
 import copy
+import io
 import os
 import shlex
 import subprocess
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 
@@ -17,7 +20,7 @@ from pandora.config import loader
 from pandora.engine.runner import toolchain_of
 from pandora.errors import ConfigError
 from pandora.executor.interface import Golden, Instance, Receipt, Result, Usage
-from pandora.worker import canary, enrolled
+from pandora.worker import canary, enrolled, gc
 
 EXAMPLES = Path(__file__).resolve().parents[1] / 'config/examples'
 JOURNEYS = EXAMPLES / 'acme.pandora.toml'
@@ -430,6 +433,64 @@ class CanaryRun(unittest.TestCase):
         [(prober, cache), _] = driver.probes
         self.assertEqual(prober, 'canary-net-b')
         self.assertIn('/dev/tcp/10.0.0.1/4199', cache)
+
+    def test_a_sweep_during_a_canary_removes_nothing(self):
+        """#310: a canary's instances and goldens have no ledger row."""
+        receipts, touched = [], []
+        root = self.root
+
+        class Swept(FakeDriver):
+            def instances(self, *, check=False):
+                touched.append('instances')
+                return [{'name': 'run-canary-journey', 'state': 'RUNNING', 'created': ''}]
+
+            def pool_usage(self):
+                return {'ok': True}
+
+            def qgroups(self):
+                return {}
+
+            def clone(self, golden, tag, limits=None):
+                receipts.append(gc.sweep(root, self, keep=0))
+                receipts.append(gc.sweep(root, self, keep=0, goldens_only=True))
+                return super().clone(golden, tag, limits=limits)
+
+        spec = self.config['worker']
+        driver = Swept(built=['golden-' + toolchain_of(spec).fingerprint()])
+        verdict = canary.run(self.root, targets=self.targets(self.missing), driver=driver)
+        self.assertTrue(verdict['ok'], verdict['reason'])
+        self.assertTrue(receipts)
+        for receipt in receipts:
+            self.assertFalse(receipt['ok'])
+            self.assertIn('a canary or another sweep is running', receipt['reason'])
+            self.assertEqual(receipt['removed'], [])
+        self.assertEqual(touched, [])
+        self.assertEqual(gc.sweep(self.root, driver, dry_run=True)['removed'][0]['name'],
+                         'run-canary-journey', 'the lock ends with the canary')
+
+    def test_a_canary_waits_for_a_sweep_or_another_canary(self):
+        for sweeping in (True, False):
+            with self.subTest(sweeping=sweeping):
+                self.waits_for(sweeping)
+
+    def waits_for(self, sweeping):
+        started = threading.Event()
+
+        class Started(FakeDriver):
+            def incus(self, *args, **kwargs):
+                started.set()
+                return super().incus(*args, **kwargs)
+
+        thread = threading.Thread(target=canary.run, args=(self.root,),
+                                  kwargs={'targets': [], 'driver': Started()})
+        with gc.canary_lock(self.root, sweeping=sweeping) as free, \
+                contextlib.redirect_stderr(io.StringIO()) as said:
+            self.assertTrue(free)
+            thread.start()
+            self.assertFalse(started.wait(timeout=0.3))
+            self.assertIn('waiting for a gc', said.getvalue())
+        thread.join(timeout=10)
+        self.assertTrue(started.is_set())
 
     def test_no_targets_is_a_failure_not_a_pass(self):
         verdict = canary.run(self.root, targets=[], driver=FakeDriver())
