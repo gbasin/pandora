@@ -1598,6 +1598,16 @@ class Hints(DaemonCase):
         collect.assert_called_once()
         self.assertEqual(answer.exit, 0)
         self.assertEqual(self.result_of(answer.accepted['run'])['outputs'], outputs)
+        self.assertNotIn(b'browser trace', answer.err)
+
+        remote['dropped_traces'] = [{'path': 'out/a-trace.zip', 'bytes': 3 << 20},
+                                    {'path': 'out/b-trace.zip', 'bytes': 1 << 20}]
+        with mock.patch.object(FakeWorker, 'follow', return_value=(remote, 0)), \
+                mock.patch.object(FakeWorker, 'collect', return_value=dict(outputs)):
+            answer = self.call(['pnpm', 'unit'])
+        self.assertEqual(answer.exit, 0)
+        self.assertIn(b'pandora: the Boat result was too large to send, so 2 browser traces '
+                      b'(4 MiB) stayed behind', answer.err)
 
     def test_an_oom_result_carries_the_engines_hint_to_the_caller(self):
         original = FakeWorker.follow

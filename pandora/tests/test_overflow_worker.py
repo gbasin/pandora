@@ -114,6 +114,57 @@ class OverflowWorkerTest(unittest.TestCase):
         self.assertEqual(result, self.execute())
         self.assertEqual(self.fake.call_count, 1)
 
+    def finish_with(self, files):
+        def finish(root, run_id):
+            result = self.finish(root, run_id)
+            for name, size in files.items():
+                path = root / 'runs' / run_id / 'outputs' / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b'x' * size)
+            return result
+        self.fake.side_effect = finish
+        with patch.object(worker, 'DELIVERABLE_BYTES', 1000):
+            result = self.execute()
+        outputs = self.root / 'runs' / self.packet['run_id'] / 'outputs'
+        kept = {str(path.relative_to(outputs)) for path in outputs.rglob('*') if path.is_file()}
+        self.assertEqual(result, self.execute(), 'a duplicate returns the same result')
+        return result, kept
+
+    def test_a_result_that_fits_keeps_its_traces(self):
+        files = {'reports/a-trace.zip': 600, 'reports/stack.log': 300}
+        result, kept = self.finish_with(files)
+        self.assertNotIn('dropped_traces', result)
+        self.assertEqual(kept, set(files))
+
+    def test_an_oversized_result_drops_only_the_largest_traces_it_must(self):
+        result, kept = self.finish_with({
+            'reports/a-buyer-trace.zip': 500, 'reports/t/trace.zip': 400,
+            'reports/.playwright-artifacts-1/traces/x.network': 900,
+            'reports/.playwright-artifacts-1/traces/resources/y.jpeg': 900,
+            'reports/stack.log': 450, 'reports/bundle.zip': 100})
+        self.assertEqual(result['outcome'], 'passed')
+        self.assertEqual(result['dropped_traces'],
+                         [{'path': 'reports/.playwright-artifacts-1', 'bytes': 1800},
+                          {'path': 'reports/a-buyer-trace.zip', 'bytes': 500}])
+        self.assertEqual(kept, {'reports/t/trace.zip', 'reports/stack.log', 'reports/bundle.zip',
+                                'reports/traces-dropped.txt'})
+
+    def test_an_oversized_result_that_is_not_traces_is_left_whole(self):
+        files = {'reports/bundle.zip': 2000, 'reports/backtrace.zip': 2000}
+        result, kept = self.finish_with(files)
+        self.assertNotIn('dropped_traces', result)
+        self.assertEqual(kept, set(files))
+
+    def test_a_directory_of_only_traces_still_comes_home(self):
+        _, kept = self.finish_with({'reports/trace.zip': 2000})
+        self.assertEqual(kept, {'reports/traces-dropped.txt'})
+
+    def test_a_trace_that_is_a_declared_output_is_kept(self):
+        self.packet['request']['plan']['outputs'][0]['paths'] = ['reports/trace.zip']
+        result, kept = self.finish_with({'reports/trace.zip': 2000})
+        self.assertNotIn('dropped_traces', result)
+        self.assertEqual(kept, {'reports/trace.zip'})
+
     def test_supervisor_return_does_not_prove_completion_or_result_existence(self):
         self.fake.side_effect = None
         self.fake.return_value = {'outcome': 'passed'}

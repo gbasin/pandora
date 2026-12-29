@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import re
+import shutil
 import tempfile
 import time
 
@@ -19,6 +20,17 @@ from . import admission, runner
 from .ledger import Ledger
 from .scheduler import gate
 from .service import WORKER_ONLY
+
+
+# The worker uploads one archive through a proxy that refuses a body over 100 MB,
+# whatever the broker would accept. Sizes are taken before compression, which
+# saves nothing on the archives and images that fill a large result.
+DELIVERABLE_BYTES = 90 * 1024 * 1024
+# Recordings of what a browser did. A person may read one after a failure, and no
+# later step takes one as input, so a verdict without them is still a whole verdict.
+TRACE = re.compile(r'(?:.*[.-])?trace\.zip')
+UNFINISHED_TRACES = '.playwright-artifacts-'
+DROPPED_NOTE = 'traces-dropped.txt'
 
 
 class PacketRejected(ValueError):
@@ -131,6 +143,55 @@ def finished_result(paths, ledger, run_id, request):
     return result
 
 
+def shed_traces(paths, run_id, declared):
+    """Drop browser traces, largest first, until the result can be delivered.
+
+    A result too large to upload loses its verdict and log with it. Nothing but
+    a trace is ever dropped: an oversized result that is something else still
+    fails in delivery. A trace that is itself a declared output stays too. The
+    result names what is gone, the client says so, and a note takes the traces'
+    place, so a declared directory that held nothing else still comes home.
+    """
+    outputs = paths.attempt(run_id) / 'outputs'
+    sizes, traces = {}, {}
+    for path in outputs.rglob('*'):
+        if path.is_symlink() or not path.is_file():
+            continue
+        sizes[path] = path.stat().st_size
+        parts = path.relative_to(outputs).parts
+        folder = next((index for index, part in enumerate(parts[:-1])
+                       if part.startswith(UNFINISHED_TRACES)), None)
+        if folder is not None:
+            unit = outputs.joinpath(*parts[:folder + 1])
+        elif TRACE.fullmatch(path.name) and str(path.relative_to(outputs)) not in declared:
+            unit = path
+        else:
+            continue
+        traces[unit] = traces.get(unit, 0) + sizes[path]
+    total = sum(sizes.values()) + paths.log(run_id).stat().st_size
+    dropped = []
+    for unit, size in sorted(traces.items(), key=lambda item: (-item[1], str(item[0]))):
+        if total <= DELIVERABLE_BYTES:
+            break
+        if unit.is_dir():
+            shutil.rmtree(unit)
+        else:
+            unit.unlink()
+        total -= size
+        dropped.append({'path': str(unit.relative_to(outputs)), 'bytes': size})
+    if dropped:
+        for name in declared:
+            gone = [item for item in dropped if item['path'].startswith(name.rstrip('/') + '/')]
+            if gone:
+                (outputs / name).mkdir(parents=True, exist_ok=True)
+                (outputs / name / DROPPED_NOTE).write_text(
+                    'This Boat result was too large to send, so these traces were dropped:\n'
+                    + ''.join('%s (%d bytes)\n' % (item['path'], item['bytes']) for item in gone))
+        result = json.loads(paths.result(run_id).read_text())
+        result['dropped_traces'] = dropped
+        atomic_json(paths.result(run_id), result)
+
+
 def execute(packet, *, source, root, allowed, supervise=None):
     """Claim the original IDs once, then use the existing engine result layout.
 
@@ -184,6 +245,9 @@ def execute(packet, *, source, root, allowed, supervise=None):
     with gate(root):
         ledger = Ledger(paths.ledger)
         try:
+            finished_result(paths, ledger, run_id, request)
+            shed_traces(paths, run_id, [path for output in plan['outputs']
+                                        for path in output.get('paths') or []])
             return finished_result(paths, ledger, run_id, request)
         finally:
             ledger.close()
