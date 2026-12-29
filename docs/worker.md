@@ -226,8 +226,9 @@ pandora worker canary --mark
   worker.
 * `--mark` writes the ready state from the verdict. Without it the canary only
   reports.
-* The canary and `gc` never overlap. The canary waits for a sweep in progress,
-  and `gc` sweeps nothing while a canary runs. The lock is
+* The canary and `gc` never overlap. The canary waits for a sweep or another
+  canary in progress, and `gc` sweeps nothing while a canary runs. The wait
+  counts against the client's `--timeout`. The lock is
   `<engine_root>/canary.lock`.
 
 `provision` without `--no-canary` runs the same canary and marks the verdict.
@@ -562,9 +563,8 @@ collection every five minutes. Golden collection runs `gc --goldens-only
 --unused-days 7` on the worker. It removes a golden past the keep count once no
 run has used it for seven days, and never touches runs or volumes. It has no
 enrollment data, so the keep count protects a named golden there, not
-`pandora.toml`. If a canary or a manual `gc` is running, that night's unit fails without removing
-anything, and the next night's collects.
-Source
+`pandora.toml`. If a canary or a manual `gc` is running, that night's unit fails
+without removing anything, and the next night's collects. Source
 collection runs separately from health checks and preserves live, fresh, and
 recent reusable snapshots. Run `pandora worker gc-sources` to collect manually.
 The worker user needs linger enabled, as provisioning does. Install these timers

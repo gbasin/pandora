@@ -5,7 +5,9 @@ the enrolled `pandora.toml` ran on. These pin down the derivation: the golden
 it proves is the one a routed run would build, and the journey it runs is the
 journey job's own argv.
 """
+import contextlib
 import copy
+import io
 import os
 import shlex
 import subprocess
@@ -450,6 +452,7 @@ class CanaryRun(unittest.TestCase):
 
             def clone(self, golden, tag, limits=None):
                 receipts.append(gc.sweep(root, self, keep=0))
+                receipts.append(gc.sweep(root, self, keep=0, goldens_only=True))
                 return super().clone(golden, tag, limits=limits)
 
         spec = self.config['worker']
@@ -465,7 +468,12 @@ class CanaryRun(unittest.TestCase):
         self.assertEqual(gc.sweep(self.root, driver, dry_run=True)['removed'][0]['name'],
                          'run-canary-journey', 'the lock ends with the canary')
 
-    def test_a_canary_waits_for_a_sweep_in_progress(self):
+    def test_a_canary_waits_for_a_sweep_or_another_canary(self):
+        for sweeping in (True, False):
+            with self.subTest(sweeping=sweeping):
+                self.waits_for(sweeping)
+
+    def waits_for(self, sweeping):
         started = threading.Event()
 
         class Started(FakeDriver):
@@ -475,10 +483,12 @@ class CanaryRun(unittest.TestCase):
 
         thread = threading.Thread(target=canary.run, args=(self.root,),
                                   kwargs={'targets': [], 'driver': Started()})
-        with gc.canary_lock(self.root, sweeping=True) as free:
+        with gc.canary_lock(self.root, sweeping=sweeping) as free, \
+                contextlib.redirect_stderr(io.StringIO()) as said:
             self.assertTrue(free)
             thread.start()
             self.assertFalse(started.wait(timeout=0.3))
+            self.assertIn('waiting for a gc', said.getvalue())
         thread.join(timeout=10)
         self.assertTrue(started.is_set())
 

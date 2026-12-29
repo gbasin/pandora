@@ -59,6 +59,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 import fcntl
 import json
+import sys
 import time
 from pathlib import Path
 
@@ -73,18 +74,21 @@ def canary_lock(root, *, sweeping):
     """Keep a sweep and a canary apart. Yields False when a sweep must not run.
 
     A canary's instances and goldens have no ledger row, so to a sweep they
-    look leaked. The canary holds this shared for as long as it runs and waits
-    for a sweep in progress. A sweep never waits: a canary takes minutes. The
-    kernel drops the lock when its holder dies, so a killed canary's leftovers
-    are still collected.
+    look leaked. The canary holds this for as long as it runs, and waits for a
+    sweep or another canary, whose instances would have the same names. A sweep
+    never waits: a canary takes minutes. The kernel drops the lock when its
+    holder dies, so a killed canary's leftovers are still collected.
     """
     with (Path(root) / 'canary.lock').open('a') as handle:
         try:
-            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB if sweeping
-                        else fcntl.LOCK_SH)
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            yield False
-            return
+            if sweeping:
+                yield False
+                return
+            print('canary: waiting for a gc or another canary to finish',
+                  file=sys.stderr, flush=True)
+            fcntl.flock(handle, fcntl.LOCK_EX)
         yield True
 
 
