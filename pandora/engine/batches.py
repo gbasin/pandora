@@ -13,8 +13,10 @@ ordinary child run on the same host -- claims them first-free-first-served:
     halt                  exists: stop claiming new batches
 
 The claim is an atomic rename; the rest of the protocol runs under a flock on
-`lock`, so a crashed writer can leave at most a leased file that does not name
-its holder -- which the parent requeues like any other orphaned lease.
+`lock`. Every record is written aside and renamed into place, so `failed`, which
+reads without the lock, never sees half of one, and a crashed writer can leave
+at most a leased file that does not name its holder -- which the parent requeues
+like any other orphaned lease.
 
 A shard that dies holding a batch leaves the lease. The parent's poll loop
 returns it to `pending` while its attempt count is under `batch_attempts`,
@@ -23,6 +25,7 @@ poison batch therefore costs its cap times a batch, never the run.
 """
 import fcntl
 import json
+import os
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -49,6 +52,12 @@ class Queue:
             fcntl.flock(handle, fcntl.LOCK_EX)
             yield
 
+    def _write(self, path, data):
+        """Put a whole record at `path`. The caller holds the lock."""
+        staged = self.dir / 'staged.json'
+        staged.write_text(json.dumps(data))
+        os.replace(staged, path)
+
     # -- the shard half ------------------------------------------------------
 
     def claim(self, holder):
@@ -72,7 +81,7 @@ class Queue:
             data.update({'holder': holder, 'attempt': attempt})
             leased = self.dir / 'leased' / spec.name
             spec.rename(leased)
-            leased.write_text(json.dumps(data))
+            self._write(leased, data)
             return data
 
     def complete(self, seq, holder, *, outcome, report):
@@ -81,8 +90,7 @@ class Queue:
             leased = self.dir / 'leased' / ('%06d.json' % seq)
             data = json.loads(leased.read_text()) if leased.exists() else {'batch': seq}
             data.update({'holder': holder, 'outcome': outcome, 'report': report})
-            done = self.dir / 'done' / ('%06d.json' % seq)
-            done.write_text(json.dumps(data))
+            self._write(self.dir / 'done' / ('%06d.json' % seq), data)
             leased.unlink(missing_ok=True)
 
     # -- the parent half -----------------------------------------------------
@@ -104,9 +112,8 @@ class Queue:
                 mark = self.dir / 'attempts' / ('%06d' % seq)
                 attempts = int(mark.read_text() or 0) if mark.exists() else 0
                 if attempts < cap:
-                    target = self.dir / 'pending' / lease.name
-                    target.write_text(json.dumps({'batch': seq,
-                                                  'testIds': data.get('testIds', [])}))
+                    self._write(self.dir / 'pending' / lease.name,
+                                {'batch': seq, 'testIds': data.get('testIds', [])})
                     lease.unlink()
                     requeued.append(seq)
                 else:

@@ -12,6 +12,7 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path, PurePosixPath
+from unittest import mock
 
 from pandora.config import loader
 from pandora.engine import batches, fanout, runner
@@ -644,6 +645,36 @@ class BatchQueueTest(unittest.TestCase):
         self.queue.claim('rA')
         self.queue.halt()
         self.assertIsNone(self.queue.claim('rB'))
+
+    def halfway(self, then):
+        """Stop each record write halfway and run `then` before it continues."""
+        def write_text(path, text):
+            with path.open('w') as handle:
+                handle.write(text[:len(text) // 2])
+                handle.flush()
+                then()
+                handle.write(text[len(text) // 2:])
+        return mock.patch.object(Path, 'write_text', write_text)
+
+    def test_a_record_being_written_is_not_read_as_a_batch(self):
+        # The parent asks `failed` on every poll, without the lock. Reading half
+        # of a shard's record ended the whole fan-out as an engine error (#306).
+        spec = self.queue.claim('rA')
+        seen = []
+        with self.halfway(lambda: seen.append(self.queue.failed())):
+            self.queue.complete(spec['batch'], 'rA', outcome='failed', report=True)
+        self.assertEqual(seen, [[]])
+        self.assertEqual([row['batch'] for row in self.queue.failed()], [1])
+
+    def test_a_shard_killed_while_claiming_leaves_a_lease_that_requeues(self):
+        def killed():
+            if not list((self.dir / 'pending').glob('000001.json')):
+                raise KeyboardInterrupt
+
+        with self.halfway(killed), self.assertRaises(KeyboardInterrupt):
+            self.queue.claim('rA')
+        self.assertEqual(self.queue.release_dead(lambda rid: False, cap=2), ([1], []))
+        self.assertEqual(self.queue.claim('rB')['testIds'], ['t1', 't2'])
 
     def test_drained_needs_nothing_pending_and_nothing_leased(self):
         self.queue.claim('rA')
