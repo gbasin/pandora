@@ -156,6 +156,16 @@ class OverflowRouting(unittest.TestCase):
         self.assertEqual(json.loads(self.paths.result('r-original').read_text()),result)
         self.assertTrue((self.attempt / 'overflow-ack.pending').exists())
 
+    def test_a_result_that_dropped_its_traces_is_collected(self):
+        self.claim()
+        dropped = [{'path': 'out/a-trace.zip', 'bytes': 9}]
+        blob = self.blob(dict(self.result(), dropped_traces=dropped),
+                         **{'outputs/out/traces-dropped.txt': b'gone'})
+        overflow.receive(self.paths, self.ledger, 'r-original', blob, self.policy)
+        saved = json.loads(self.paths.result('r-original').read_text())
+        self.assertEqual((saved['outcome'], saved['dropped_traces']), ('passed', dropped))
+        self.assertEqual((self.attempt / 'outputs/out/traces-dropped.txt').read_bytes(), b'gone')
+
     def test_wrong_identity_bad_receipt_and_unsafe_output_never_pass(self):
         self.claim()
         for changes in ({'input_id':'different'},{'receipt':{'clean':False}},

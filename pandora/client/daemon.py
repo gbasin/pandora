@@ -2678,6 +2678,14 @@ class Daemon:
         for path in collected.get('missing', []):
             # `missing` is a verdict of its own. It is not zero failures.
             run.note('declared output %s is missing from the run' % path)
+        dropped = result.get('dropped_traces')
+        dropped = [item for item in (dropped if isinstance(dropped, list) else [])
+                   if isinstance(item, dict) and type(item.get('bytes')) is int]
+        if dropped:
+            run.note('the Boat result was too large to send, so %d browser trace%s (%.0f MiB) '
+                     'were discarded; the verdict and log are complete'
+                     % (len(dropped), '' if len(dropped) == 1 else 's',
+                        sum(item['bytes'] for item in dropped) / 1048576))
         result['outputs'] = collected
         code = result.get('cli_exit', 70)
         if result['outcome'] in ('passed', 'command_failed') and (

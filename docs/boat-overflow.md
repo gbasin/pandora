@@ -113,6 +113,13 @@ result archives are capped at 256 MiB compressed/1 GiB expanded. Streamed logs
 preserve offsets with a fixed 64 MiB prefix; final collection includes the full
 log within the archive limit.
 
+The proxy in front of the controller refuses a body over 100 MB, below the
+archive cap. When a result would be over 90 MiB, the worker drops browser traces
+(`trace.zip`, `*-trace.zip` and `.playwright-artifacts-*`), largest first, until
+it fits. It never drops anything else, so an oversized result without traces
+still fails in delivery. `dropped_traces` in the result lists what is gone,
+`traces-dropped.txt` stands in its place, and the client says so in the run log.
+
 CI and Pandora share the trusted internal host boundary selected by the owner.
 Signing is optional and uses a dedicated controller-held overflow key delivered
 to the outer worker only after the canary passes. It is never mounted into the
