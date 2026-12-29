@@ -551,6 +551,13 @@ class DaemonRetry(DaemonCase):
                          b'No tests ran. This was the retry.')
         self.assertFalse(self.marker.exists(), 'a retry never runs locally')
 
+        # The first attempt ended another way, so "no tests ran" is not known of both.
+        RetryWorker.script, RetryWorker.resubmitted = [INFRA, dict(unfit, run_id='r2')], []
+        answer, result = self.run_unit()
+        self.assertIn(b'infrastructure failed on both attempts: r1 (clone-failed), then r2 '
+                      b'(overflow-canary-failed)', answer.err.rstrip().splitlines()[-1])
+        self.assertNotIn(b'No tests ran', answer.err)
+
     def test_a_retry_forgets_where_the_first_attempt_ran(self):
         # The first attempt went to Boat. The second stays on the worker.
         states = [{'state': 'running', 'destination': 'boat'}, {'state': 'running'}]
@@ -561,9 +568,10 @@ class DaemonRetry(DaemonCase):
 
         RetryWorker.script = [INFRA, PASS]
         with mock.patch.object(RetryWorker, 'follow', follow):
-            answer, _ = self.run_unit()
+            answer, result = self.run_unit()
         meta = json.loads((self.state / 'runs' / answer.accepted['run'] / 'meta.json').read_text())
         self.assertIsNone(meta['destination'])
+        self.assertEqual([item['destination'] for item in result['attempts']], ['boat', None])
 
     def test_output_that_reached_the_caller_forbids_the_retry(self):
         RetryWorker.script = [INFRA]

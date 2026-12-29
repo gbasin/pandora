@@ -2592,7 +2592,7 @@ class Daemon:
         """
         go, cause, why = self.retry_verdict(run, plan, result)
         attempt = {'remote': run.remote, 'outcome': result.get('outcome') if isinstance(
-            result, dict) else None, 'cause': cause,
+            result, dict) else None, 'cause': cause, 'destination': run.destination,
             'cli_exit': result.get('cli_exit') if isinstance(result, dict) else None,
             'wall_seconds': result.get('wall_seconds') if isinstance(result, dict) else None}
         if go:
@@ -2652,9 +2652,12 @@ class Daemon:
                 elif cause == 'overflow-result-rejected':
                     result['hint'] = 'The primary worker rejected the Boat result archive.'
                 elif cause == 'overflow-canary-failed':
-                    result['hint'] = 'The Boat VM failed its startup check. No tests ran.'
-                    if run.attempts:
-                        result['hint'] += ' This was the retry.'
+                    # Said of every attempt, or not at all: a first attempt that
+                    # ended another way keeps the hint `retry` gave both.
+                    if all(item['cause'] == cause for item in run.attempts):
+                        result['hint'] = 'The Boat VM failed its startup check. No tests ran.'
+                        if run.attempts:
+                            result['hint'] += ' This was the retry.'
                 else:
                     diagnostic = broker.get('diagnostic')
                     reason = diagnostic.get('reason') if isinstance(diagnostic, dict) else None

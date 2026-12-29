@@ -1,5 +1,5 @@
 """Primary-worker ownership and custody recovery, with real ledger/files."""
-from contextlib import closing
+from contextlib import closing, redirect_stdout
 import copy
 import io
 import json
@@ -365,6 +365,18 @@ class OverflowRouting(unittest.TestCase):
                                     sleep=lambda _: None)
         self.assertEqual(result['outcome'], 'infra_failed')
         self.assertEqual(result['evidence']['cause'], 'overflow-canary-failed')
+
+        # The retry carries the whole request, so it can overflow in its turn.
+        with patch.object(runner, 'spawn', return_value=1), redirect_stdout(io.StringIO()) as out:
+            service.main(['--root', str(self.paths.root), 'resubmit', '--run', 'r-original',
+                          '--request-id', 'request-original:retry', '--client', 'owner'])
+        retry = json.loads(out.getvalue())['run_id']
+        self.ledger.update(retry, state='queued', queued_at=100, queue_deadline=600)
+        self.assertTrue(overflow.claim_if_eligible(self.paths, self.ledger,
+                                                   self.ledger.get(retry), now=120))
+        packet = overflow.packet_of(self.paths, self.ledger.get(retry))
+        self.assertEqual((packet['run_id'], packet['manifest']), (retry, self.manifest))
+        self.assertTrue(overflow.input_archive(self.paths, self.ledger.get(retry)))
 
     def test_dispatch_wait_runs_from_the_claim_not_the_queue_bound(self):
         # Claimed 10 s before the OVH queue bound (600) ends. The broker needs
