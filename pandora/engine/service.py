@@ -670,8 +670,10 @@ def cmd_gc_sources(args):
 
 
 def cmd_retain(args):
-    return emit({'ok': True, **runner.retain(args.root, keep_seconds=args.keep,
-                                             keep_failed_seconds=args.keep_failed)})
+    answer = runner.retain(args.root, keep_seconds=args.keep,
+                           keep_failed_seconds=args.keep_failed)
+    emit({'ok': not answer['failed'], **answer})
+    return 1 if answer['failed'] else 0
 
 
 def cmd_cache_stats(args):
