@@ -490,8 +490,7 @@ class AgainstARealDaemon(DaemonCase):
 
     def test_a_worker_the_daemon_knows_is_down_fails(self):
         from pandora.errors import WorkerUnreachable
-        from pandora.tests.test_fallback import FakeWorker
-        FakeWorker.health_raises = WorkerUnreachable('no route')
+        self.health_fails(WorkerUnreachable('no route'))
         self.daemon.health.poll()
         self.assertFalse(self.daemon.health.known_down())
         self.daemon.health.poll()
