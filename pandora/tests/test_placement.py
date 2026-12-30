@@ -236,7 +236,7 @@ class RemoteOverride(PlacementCase):
     def test_a_worker_known_down_is_the_same_error_once_the_submission_fails(self):
         # --remote can only run on the worker, so a `down` reading does not
         # refuse it unasked: the poll can time out against a worker that is up.
-        FakeWorker.health_raises = WorkerUnreachable('gone')
+        self.health_fails(WorkerUnreachable('gone'))
         self.daemon.health.poll()
         self.daemon.health.poll()
         FakeWorker.raises = WorkerUnreachable('no route to host')
@@ -246,7 +246,7 @@ class RemoteOverride(PlacementCase):
         self.assertFalse(self.marker.exists())
 
     def test_a_worker_wrongly_known_down_still_takes_a_remote_override(self):
-        FakeWorker.health_raises = WorkerUnreachable('timeout: no output within 20 s')
+        self.health_fails(WorkerUnreachable('timeout: no output within 20 s'))
         self.daemon.health.poll()
         self.daemon.health.poll()
         answer = self.place(['pnpm', 'node'], 'remote')

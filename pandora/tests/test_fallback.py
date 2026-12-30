@@ -177,6 +177,19 @@ class DaemonCase(unittest.TestCase):
         self.thread = threading.Thread(target=self.daemon.serve, daemon=True)
         self.thread.start()
 
+    def health_fails(self, error):
+        """Make every later health call raise `error`.
+
+        The daemon's own thread polls once at start. On a busy machine that poll
+        can land after the test's setup, where it adds a failure of its own or
+        resets the count, so it finishes first.
+        """
+        deadline = time.monotonic() + 10
+        while not self.daemon.health.state()['polls']:
+            self.assertLess(time.monotonic(), deadline, 'the daemon never polled')
+            time.sleep(0.01)
+        FakeWorker.health_raises = error
+
     # -- a client, without the shim's process ------------------------------
 
     def call(self, argv, cwd=None, timeout=60, sock=None):
@@ -1432,7 +1445,7 @@ class WorkerKnownDown(DaemonCase):
                 self.daemon.health.stop()
 
     def test_a_known_down_worker_falls_back_without_submitting(self):
-        FakeWorker.health_raises = WorkerUnreachable('ssh: connect timed out')
+        self.health_fails(WorkerUnreachable('ssh: connect timed out'))
         self.daemon.health.poll()
         self.daemon.health.poll()
         self.assertTrue(self.daemon.health.known_down())
@@ -1448,7 +1461,7 @@ class WorkerKnownDown(DaemonCase):
         self.assertEqual(meta['reason'], 'fallback:worker-down')
 
     def known_down(self):
-        FakeWorker.health_raises = WorkerUnreachable('timeout: no output within 20 s')
+        self.health_fails(WorkerUnreachable('timeout: no output within 20 s'))
         self.daemon.health.poll()
         self.daemon.health.poll()
         self.assertTrue(self.daemon.health.known_down())
@@ -1479,7 +1492,7 @@ class WorkerKnownDown(DaemonCase):
         self.assertGreater(self.daemon.health.state()['polls'], before, 'the nudge polled')
 
     def test_ps_carries_the_worker_state(self):
-        FakeWorker.health_raises = WorkerUnreachable('gone')
+        self.health_fails(WorkerUnreachable('gone'))
         self.daemon.health.poll()
         self.daemon.health.poll()
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
