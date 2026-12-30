@@ -196,6 +196,13 @@ class FakeDriver:
     def clone(self, golden, tag, limits=None):
         return Instance(name=tag, run_id=tag, golden=golden.name, clone_seconds=0.1)
 
+    def usage(self, instance):
+        return Usage(memory_current=8 << 20, memory_high=460 << 20, memory_max=512 << 20,
+                     events={'high': 0, 'max': 0, 'oom_kill': 0},
+                     pressure={'memory_full_avg10': 0.0})
+
+    oom_reason = 'memory-thrash'
+
     def harden(self, instance, limits):
         pass
 
@@ -210,6 +217,8 @@ class FakeDriver:
         if 'up -d' in script:
             return 0, 'ok\n4\n', ''
         if 'dd if=' in script:
+            if 'count=128 ' in script:
+                return 1, 'dd: error writing: Disk quota exceeded\n67108864\n', ''
             return 0, 'dd: error writing: Disk quota exceeded\n', ''
         return 0, '0\n', ''
 
@@ -217,9 +226,12 @@ class FakeDriver:
         self.executed.append((instance.name, list(argv), dict(env or {})))
         if instance.name == 'canary-oom':
             return Result(exit_code=137, outcome='oom', seconds=1.0, usage=Usage(),
-                          evidence={'reason': 'ceiling', 'events': {'oom_kill': 1}})
+                          evidence={'reason': self.oom_reason, 'events': {'high': 15000}})
         return Result(exit_code=0, outcome='ok', seconds=1.0,
                       usage=Usage(memory_peak=3000 * 1048576))
+
+    def settle_qgroups(self):
+        return False
 
     def volume_bytes(self, name):
         return 4 << 30
@@ -282,6 +294,87 @@ class CanaryRun(unittest.TestCase):
                 self.assertEqual(verdict['ok'], not failed, names)
                 self.assertLessEqual(failed, names)
 
+    def test_boat_refuses_missing_watchdog_inputs_before_stress_and_cleans_up(self):
+        from dataclasses import replace
+        from unittest import mock
+
+        for change, detail in [
+                ({'pressure': {}}, 'memory.pressure'),
+                ({'pressure': {'memory_full_avg10': float('nan')}}, 'memory.pressure'),
+                ({'events': {'high': 0, 'max': 0}}, 'oom_kill'),
+                ({'memory_current': 0}, 'memory.current'),
+                ({'memory_high': 0}, 'memory.high'),
+                ({'memory_max': 1024 << 20}, 'memory.max')]:
+            with self.subTest(detail=detail):
+                driver = FakeDriver()
+                targets = self.targets(self.missing)
+                driver.built.add(driver.golden_name(canary.toolchain_of(targets[0]['toolchain'])))
+                driver.usage = mock.Mock(return_value=replace(driver.usage(None), **change))
+                verdict = canary.run(self.root, targets=targets, driver=driver, timing=canary.BOAT)
+                self.assertFalse(verdict['ok'])
+                self.assertTrue(any(detail in check['detail'] and not check['ok']
+                                    for check in verdict['checks']), verdict)
+                self.assertFalse(any(name == 'canary-oom' for name, *_ in driver.executed))
+                self.assertTrue(any(check['check'] == 'canary-oom destroy receipt clean'
+                                    and check['ok'] for check in verdict['checks']))
+
+    def test_kernel_oom_does_not_prove_the_boat_watchdog(self):
+        driver = FakeDriver()
+        driver.oom_reason = 'oom_kill'
+        targets = self.targets(self.missing)
+        driver.built.add(driver.golden_name(canary.toolchain_of(targets[0]['toolchain'])))
+        verdict = canary.run(self.root, targets=targets, driver=driver, timing=canary.BOAT)
+        self.assertEqual([check['check'] for check in verdict['checks'] if not check['ok']],
+                         ['watchdog detected file-cache thrash'])
+
+    def test_compact_stress_is_scoped_to_qualified_boat_probe(self):
+        seen = []
+
+        class Recording(FakeDriver):
+            thrash_seconds = 15.0
+
+            def usage(self, instance):
+                from dataclasses import replace
+                return replace(super().usage(instance), memory_high=int(self.cap * .9) << 20,
+                               memory_max=self.cap << 20)
+
+            def harden(self, instance, limits):
+                self.cap = limits.ceiling_mib
+
+            def execute(self, instance, argv, env=None, cwd=None, limits=None):
+                if instance.name == 'canary-oom':
+                    seen.append((limits.ceiling_mib, limits.wall_seconds, self.thrash_seconds,
+                                 'seq 1 24' in argv[-1], cwd))
+                return super().execute(instance, argv, env=env, cwd=cwd, limits=limits)
+
+        driver = Recording(built=self.built().built)
+        for timing, compact in [(canary.BOAT, True), (canary.BOAT, False), (canary.WORKER, True)]:
+            verdict = canary.run(self.root, targets=self.targets(self.missing), driver=driver,
+                                 timing=timing, compact_watchdog=compact)
+            self.assertTrue(verdict['ok'], verdict['reason'])
+            self.assertEqual(driver.thrash_seconds, 15.0)
+        canary.qualify_template(driver, Golden('seed', 'id', 'probe'))
+        self.assertEqual(seen, [(192, 45, 2.0, True, '/'), (512, 300, 15.0, False, '/'),
+                                (512, 120, 15.0, False, '/'), (512, 300, 15.0, False, '/')])
+
+    def test_release_rejects_bad_signal_kernel_oom_and_dirty_cleanup(self):
+        from unittest import mock
+
+        golden = Golden('seed', 'id', 'probe')
+        for failure in ('pressure', 'kernel', 'cleanup'):
+            driver = FakeDriver()
+            driver.destroy = mock.Mock(wraps=driver.destroy)
+            if failure == 'pressure':
+                from dataclasses import replace
+                driver.usage = mock.Mock(return_value=replace(driver.usage(None), pressure={}))
+            elif failure == 'kernel':
+                driver.oom_reason = 'oom_kill'
+            else:
+                driver.destroy.side_effect = RuntimeError('dirty')
+            with self.subTest(failure=failure), self.assertRaises((RuntimeError, ValueError)):
+                canary.qualify_template(driver, golden)
+            driver.destroy.assert_called_once()
+
     def test_a_boat_vm_whose_watchdog_never_fires_still_fails(self):
         from unittest import mock
 
@@ -299,6 +392,38 @@ class CanaryRun(unittest.TestCase):
             verdict = canary.run(self.root, targets=self.targets(self.missing), driver=driver)
         self.assertFalse(verdict['ok'])
         self.assertIn('file-cache thrash is killed as oom', verdict['reason'])
+
+    def test_boat_quota_uses_live_referenced_bytes_and_demands_a_partial_write(self):
+        from unittest.mock import Mock
+        driver = Mock()
+        driver.volume_bytes.return_value = (4 << 30) + 1
+        for rc, message, size, expected in (
+                (1, 'Disk quota exceeded', 64 << 20, True),
+                (0, 'Disk quota exceeded', 64 << 20, False),
+                (1, 'No space left on device', 64 << 20, False),
+                (1, 'Permission denied', 64 << 20, False),
+                (1, 'Disk quota exceeded', 0, False),
+                (1, 'Disk quota exceeded', 128 << 20, False),
+                (1, 'Disk quota exceeded', 'unknown', False)):
+            with self.subTest(rc=rc, message=message, size=size):
+                driver.sh.return_value = (rc, '%s\n%s\n' % (message, size), '')
+                ok, _ = canary.boat_quota_probe(driver, 'probe')
+                self.assertEqual(ok, expected)
+        driver.incus.assert_called_with('config', 'device', 'set', 'probe', 'root',
+                                        'size=4161MiB', timeout=60)
+        self.assertIn('count=128 ', driver.sh.call_args[0][1])
+
+    def test_boat_quota_refuses_missing_or_inconsistent_accounting(self):
+        from unittest.mock import Mock
+        driver = Mock()
+        driver.volume_bytes.return_value = 0
+        with self.assertRaisesRegex(ValueError, 'referenced bytes'):
+            canary.boat_quota_probe(driver, 'probe')
+        driver.settle_qgroups.side_effect = RuntimeError('inconsistent')
+        with self.assertRaisesRegex(RuntimeError, 'inconsistent'):
+            canary.boat_quota_probe(driver, 'probe')
+        driver.incus.assert_not_called()
+        driver.sh.assert_not_called()
 
     def test_quota_error_before_dd_summary_is_not_discarded(self):
         # GNU dd reports a refused write before the records/byte summaries.

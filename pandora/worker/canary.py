@@ -27,6 +27,7 @@ Every check prints one row into the verdict: name, ok, detail, seconds. The
 verdict's `ok` is false if any of them is false, and `pandora worker provision`
 refuses to write `ready` when it is.
 """
+import copy
 import json
 import os
 import shlex
@@ -39,7 +40,7 @@ from ..engine.runner import Paths, toolchain_of
 from . import gc, goldens as golden_index
 from ..executor.incus import IncusDriver
 from ..executor.interface import DestroyIncomplete, Limits
-from ..executor.memtest import hog
+from ..executor.memtest import hog, restore_hog
 
 BUDGET_SECONDS = 240
 
@@ -163,15 +164,82 @@ def usable_source(driver, toolchain, source):
     return None, ('%s is not built and no --source was given to build it from' % name)
 
 
+def require_watchdog_signals(usage, limits):
+    """A missing pressure file otherwise looks like a healthy zero throughout the probe."""
+    if usage.memory_max != limits.ceiling_mib << 20:
+        raise ValueError('memory.max differs from the requested ceiling')
+    if usage.memory_high != int(limits.ceiling_mib * 0.9) << 20:
+        raise ValueError('memory.high differs from the requested throttle')
+    if usage.memory_current <= 0:
+        raise ValueError('memory.current missing on a running instance')
+    for key in ('high', 'max', 'oom_kill'):
+        if key not in usage.events:
+            raise ValueError('memory.events missing ' + key)
+    if not 0 <= usage.pressure.get('memory_full_avg10', -1) <= 100:
+        raise ValueError('memory.pressure full avg10 missing or invalid')
+
+
+def check_watchdog(checks, driver, golden, instances, timing, hog_kind, compact):
+    boat_watchdog = timing is BOAT and hog_kind == 'file'
+    compact = compact and boat_watchdog
+    ceiling = 192 if compact else 512
+    if compact:
+        driver = copy.copy(driver)
+        driver.thrash_seconds = 2.0
+    limits = Limits(memory_mib=ceiling, ceiling_mib=ceiling, cpus_hint=1,
+                    wall_seconds=45 if compact else timing.hog_wall)
+    instance = driver.clone(golden, 'canary-oom', limits=limits)
+    instances.append(instance)
+    try:
+        checks.add('clone canary-oom under %ds' % timing.clone,
+                   instance.clone_seconds < timing.clone,
+                   '%.2fs clone, %.2fs start' % (instance.clone_seconds, instance.start_seconds))
+        driver.harden(instance, limits)
+        if boat_watchdog:
+            require_watchdog_signals(driver.usage(instance), limits)
+        argv = restore_hog() if compact else hog(hog_kind)
+        mark = time.monotonic()
+        cwd = '/' if hog_kind == 'file' else '/work'
+        result = driver.execute(instance, argv, env={}, cwd=cwd, limits=limits)
+        elapsed = time.monotonic() - mark
+        evidence = {key: value for key, value in result.evidence.items() if key != 'samples'}
+        # The default hog is a file-cache overrun; another `--hog` says its own name.
+        checks.add('file-cache thrash is killed as oom' if hog_kind == 'file'
+                   else '%s memory hog is killed as oom' % hog_kind,
+                   result.outcome == 'oom',
+                   json.dumps(evidence)[:300])
+        if boat_watchdog:
+            checks.add('watchdog detected file-cache thrash',
+                       evidence.get('reason') == 'memory-thrash', evidence.get('reason', ''))
+        deadline = limits.wall_seconds if compact else timing.oom
+        checks.add('oom verdict inside %ds' % deadline, elapsed < deadline,
+                   '%.1fs' % elapsed)
+        checks.add('oom verdict carries evidence',
+                   bool(evidence.get('reason')) and bool(evidence.get('events')),
+                   evidence.get('reason', ''))
+    finally:
+        checks.add(*receipt_of(driver, instance, instances))
+
+
+def qualify_template(driver, golden, *, compact=False):
+    """Exercise a stopped, source-free template during a Boat release."""
+    checks = Checks()
+    check_watchdog(checks, driver, golden, [], BOAT, 'file', compact)
+    if checks.failures:
+        raise RuntimeError('Watchdog qualification failed: %s' % checks.failures)
+    return checks.seconds
+
+
 def run(root, *, journey=None, surfaces=None, source=None, hog_kind='file',
         floor_gib=4, quota_gib=1, keep=False, journey_argv=None, surfaces_argv=None,
-        driver=None, targets=None, timing=None):
+        driver=None, targets=None, timing=None, compact_watchdog=False):
     """Return the verdict dictionary. Never raises for a failed check.
 
     `targets` is the derived plan: one entry per distinct toolchain an enrolled
     repository names, each with its toolchain dictionary, its source, and the
     journey and surface checks its own jobs make possible. Without it, the
     explicit `journey` / `surfaces` toolchain files are the targets.
+    `compact_watchdog` requests the short file probe for a qualified Boat restore.
     `timing` defaults to the bounds for this machine (`timing_of`).
     """
     paths = Paths(root).ensure()
@@ -179,11 +247,12 @@ def run(root, *, journey=None, surfaces=None, source=None, hog_kind='file',
         return _run(paths, journey=journey, surfaces=surfaces, source=source,
                     hog_kind=hog_kind, floor_gib=floor_gib, quota_gib=quota_gib,
                     keep=keep, journey_argv=journey_argv, surfaces_argv=surfaces_argv,
-                    driver=driver, targets=targets, timing=timing or timing_of())
+                    driver=driver, targets=targets, timing=timing or timing_of(),
+                    compact_watchdog=compact_watchdog)
 
 
 def _run(paths, *, journey, surfaces, source, hog_kind, floor_gib, quota_gib, keep,
-         journey_argv, surfaces_argv, driver, targets, timing):
+         journey_argv, surfaces_argv, driver, targets, timing, compact_watchdog):
     driver = driver or IncusDriver(root=paths.root)
     checks = Checks()
     instances = []
@@ -191,10 +260,14 @@ def _run(paths, *, journey, surfaces, source, hog_kind, floor_gib, quota_gib, ke
         targets = legacy_targets(journey, surfaces, source, journey_argv, surfaces_argv)
     budget = timing.budget * max(1, len(targets))
 
-    def clone(toolchain, tag, limits, src):
+    def prepared(toolchain, src):
         golden = driver.prepare(toolchain, source=src, log=lambda text: None)
         checks.add('golden %s ready' % golden.name, bool(golden.name),
                    'reused' if golden.reused else 'built in %.1fs' % golden.built_seconds)
+        return golden
+
+    def clone(toolchain, tag, limits, src):
+        golden = prepared(toolchain, src)
         instance = driver.clone(golden, tag, limits=limits)
         instances.append(instance)
         checks.add('clone %s under %ds' % (tag, timing.clone),
@@ -266,49 +339,29 @@ def _run(paths, *, journey, surfaces, source, hog_kind, floor_gib, quota_gib, ke
             limits = Limits(memory_mib=512, ceiling_mib=1024, cpus_hint=1,
                             wall_seconds=180, disk_gib=size)
             _, instance = clone(toolchain, 'canary-quota', limits, None)
-            megabytes = (quota_gib + 1) * 1024
-            _, out, _ = driver.sh(
-                instance.name,
-                # dd prints the quota error before its final byte-count line.
-                # Keep the diagnostics or a real refusal looks like a success.
-                'dd if=/dev/zero of=/work/.pandora-quota-probe bs=1M count=%d 2>&1; '
-                'rm -f /work/.pandora-quota-probe' % megabytes,
-                check=False, timeout=600)
-            refused = any(word in out.lower() for word in
-                          ('no space', 'quota exceeded', 'disk quota'))
-            checks.add('disk quota refuses an over-limit write', refused,
-                       '%d GiB quota over a %.2f GiB golden, wrote %d MiB: %s'
-                       % (size, base, megabytes, out.strip()[:140]))
+            if timing is BOAT and quota_gib == 1:
+                refused, detail = boat_quota_probe(driver, instance.name)
+            else:
+                megabytes = (quota_gib + 1) * 1024
+                _, out, _ = driver.sh(
+                    instance.name,
+                    'dd if=/dev/zero of=/work/.pandora-quota-probe bs=1M count=%d 2>&1; '
+                    'rm -f /work/.pandora-quota-probe' % megabytes,
+                    check=False, timeout=600)
+                refused = any(word in out.lower() for word in
+                              ('no space', 'quota exceeded', 'disk quota'))
+                detail = '%d GiB quota over a %.2f GiB golden, attempted %d MiB: %s' % (
+                    size, base, megabytes, out.strip()[:140])
+            checks.add('disk quota refuses an over-limit write', refused, detail)
             checks.add(*receipt_of(driver, instance, instances))
         except Exception as error:                                   # noqa: BLE001
             checks.add('disk quota enforced', False, '%s: %s' % (type(error).__name__, error))
 
-    # --- the memory watchdog ------------------------------------------------
-    # The first proven golden, in enrollment order, as for the quota. Either
-    # golden would do: the hog writes its own working set (see `memtest`), so
-    # the verdict does not depend on what the repository put in /work.
     if proven:
-        toolchain = proven[0]
-        limits = Limits(memory_mib=512, ceiling_mib=512, cpus_hint=1,
-                        wall_seconds=timing.hog_wall)
         try:
-            _, instance = clone(toolchain, 'canary-oom', limits, None)
-            mark = time.monotonic()
-            result = driver.execute(instance, hog(hog_kind), env={}, cwd='/work', limits=limits)
-            elapsed = time.monotonic() - mark
-            evidence = {key: value for key, value in result.evidence.items() if key != 'samples'}
-            # The default hog is a file-cache overrun; another `--hog` says its own name.
-            checks.add('file-cache thrash is killed as oom' if hog_kind == 'file'
-                       else '%s memory hog is killed as oom' % hog_kind,
-                       result.outcome == 'oom',
-                       json.dumps(evidence)[:300])
-            checks.add('oom verdict inside %ds' % timing.oom, elapsed < timing.oom,
-                       '%.1fs' % elapsed)
-            checks.add('oom verdict carries evidence',
-                       bool(evidence.get('reason')) and bool(evidence.get('events')),
-                       evidence.get('reason', ''))
-            checks.add(*receipt_of(driver, instance, instances))
-        except Exception as error:                                   # noqa: BLE001
+            golden = prepared(proven[0], None)
+            check_watchdog(checks, driver, golden, instances, timing, hog_kind, compact_watchdog)
+        except Exception as error:
             checks.add('memory watchdog works', False, '%s: %s' % (type(error).__name__, error))
 
     if not keep:
@@ -329,6 +382,28 @@ def _run(paths, *, journey, surfaces, source, hog_kind, floor_gib, quota_gib, ke
                         for target in targets],
             'reason': '; '.join('%s: %s' % (row['check'], row['detail'] or 'false')
                                 for row in failures) or None}
+
+
+def boat_quota_probe(driver, name):
+    """Shrink the disposable clone's quota after boot, when its size is known."""
+    driver.settle_qgroups()
+    used = driver.volume_bytes(name)
+    if used <= 0:
+        raise ValueError('Cannot size the quota probe without referenced bytes')
+    mib = 1 << 20
+    limit = (used + mib - 1) // mib + 64
+    driver.incus('config', 'device', 'set', name, 'root', 'size=%dMiB' % limit, timeout=60)
+    rc, out, _ = driver.sh(
+        name,
+        'file=/work/.pandora-quota-probe; '
+        'LC_ALL=C dd if=/dev/zero of="$file" bs=1M count=128 conv=fsync 2>&1; '
+        'rc=$?; stat -c %s "$file" || exit 2; rm -f "$file" || exit 2; exit "$rc"',
+        check=False, timeout=120)
+    diagnostic, _, written = out.strip().rpartition('\n')
+    refused = (rc == 1 and 'Disk quota exceeded' in diagnostic
+               and written.isdigit() and 0 < int(written) < 128 * mib)
+    return refused, '%d MiB quota, bytes written %s: %s' % (
+        limit, written[:32], diagnostic[:140])
 
 
 def journey_check(driver, checks, clone, instances, label, toolchain, source, spec, tag,

@@ -45,12 +45,18 @@ WORKING_SET_MIB = 16
 
 # Generate first, then thrash: the clock the canary holds against 60 s starts
 # before this runs, and writing 1.5 GiB of urandom takes seconds, not tens.
-WORKING_SET = (
+_WRITE_FILES = (
     'mkdir -p {dir} && for i in $(seq 1 {files}); do '
     'dd if=/dev/urandom of={dir}/$i bs=1M count={mib} oflag=direct status=none 2>/dev/null '
     '|| dd if=/dev/urandom of={dir}/$i bs=1M count={mib} conv=fsync status=none '
     '|| {{ echo "pandora-hog: write $i failed" >&2; exit 97; }}; done; '
-).format(dir=WORKING_SET_DIR, files=WORKING_SET_FILES, mib=WORKING_SET_MIB)
+)
+
+def working_set(files):
+    return _WRITE_FILES.format(dir=WORKING_SET_DIR, files=files, mib=WORKING_SET_MIB)
+
+
+WORKING_SET = working_set(WORKING_SET_FILES)
 # A write that fails (the run quota is full beside a very large golden) ends
 # the hog as `failed` within seconds, with the file number on stderr, instead
 # of thrashing a partial set until the 120 s wall reads as `timeout`.
@@ -79,6 +85,10 @@ HOGS = {
 }
 
 DEFAULT = 'file'
+
+
+def restore_hog():
+    return ['bash', '-c', working_set(24) + THRASH]
 
 
 def hog(name=DEFAULT):
