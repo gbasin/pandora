@@ -160,7 +160,9 @@ def collect(pull, source, attempt, outputs):
     `pull(relative, into_parent)` copies `/work/<relative>` into `into_parent`
     the way `incus file pull -r` does and returns False when nothing was there.
     An absent root is not an error: a run may create a fixture that did not
-    exist, and a root nothing wrote is simply one with no changes.
+    exist, and a root nothing wrote is simply one with no changes. A pull that
+    returned False and still left files failed part way, so its files may be cut
+    short and nothing is proposed.
     """
     patterns = patterns_of(outputs)
     if not patterns:
@@ -173,7 +175,12 @@ def collect(pull, source, attempt, outputs):
     for root in sorted({pull_root(pattern) for pattern in patterns}):
         parent = pulled / str(PurePosixPath(root).parent) if root else pulled
         parent.mkdir(parents=True, exist_ok=True)
-        pull(root, parent)
+        if not pull(root, parent):
+            if (pulled / root).exists() if root else any(pulled.iterdir()):
+                shutil.rmtree(pulled, ignore_errors=True)
+                return incomplete('copying %s out of the instance failed part way, so '
+                                  'nothing was proposed' % (root or 'the worktree'),
+                                  INFRA_EXIT)
     try:
         return propose(source, pulled, into, patterns)
     finally:

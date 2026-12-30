@@ -543,9 +543,10 @@ largest number of concurrent runs you expect from one client.
 Finished attempt directories have separate retention from golden images. Use
 `pandora worker retain --keep 604800 --keep-failed 604800` to keep seven days
 of successful and failed runs. It scans all attempts and preserves ledger rows
-and live runs. A directory it cannot delete does not stop the others: the
-command deletes the rest, names each failure and its error under `failed`, and
-exits 1.
+and live runs. When permissions stop a deletion, it takes ownership of that
+run's directory and tries once more. A directory it still cannot delete does not
+stop the others: the command deletes the rest, names each failure and its error
+under `failed`, and exits 1.
 
 `pandora worker expire-queued` closes overdue single-run queue entries using
 the normal `queue-timeout` result, even when their detached waiters died. It

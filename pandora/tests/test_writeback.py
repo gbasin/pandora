@@ -108,6 +108,38 @@ class Proposal(unittest.TestCase):
         self.assertFalse(record['complete'])
 
 
+class PartialPull(unittest.TestCase):
+    """A copy that failed part way must not look like a complete write-back."""
+
+    OUTPUTS = [{'kind': 'writeback', 'paths': ['fixtures/*.json']}]
+
+    def propose(self, pull):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = tree(Path(tmp) / 'source', {'fixtures/a.json': 'whole'})
+            attempt = Path(tmp) / 'attempt'
+            attempt.mkdir()
+            return proposals.collect(pull, source, attempt, self.OUTPUTS)
+
+    def test_files_cut_short_by_a_failed_pull_are_not_proposed(self):
+        def partial(root, into):
+            tree(into, {root + '/a.json': 'who'})
+            return False
+
+        record = self.propose(partial)
+        self.assertFalse(record['complete'])
+        self.assertEqual(record['changes'], {})
+        self.assertIn('failed part way', record['why'])
+
+    def test_the_same_files_from_a_pull_that_succeeded_are_proposed(self):
+        def pulled(root, into):
+            tree(into, {root + '/a.json': 'new'})
+            return True
+
+        record = self.propose(pulled)
+        self.assertTrue(record['complete'])
+        self.assertEqual(list(record['changes']), ['fixtures/a.json'])
+
+
 class Merge(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

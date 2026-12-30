@@ -1174,9 +1174,11 @@ def retain(root, *, keep_seconds=86400, keep_failed_seconds=86400):
     ledger rows, because the rows are what `same_tree_as` and the learned
     reservations are built on and they cost bytes rather than gigabytes.
 
-    A directory that cannot be deleted goes in `failed` with its error, and the
-    rest are still deleted: one bad directory must not stop the disk from being
-    freed. The command exits 1 when `failed` is not empty.
+    A supervisor killed while it copied artifacts leaves files owned by root, so
+    a directory that cannot be deleted gets its ownership fixed and one more
+    try. If that fails too, it goes in `failed` with its error and the rest are
+    still deleted: one bad directory must not stop the disk from being freed.
+    The command exits 1 when `failed` is not empty.
     """
     import shutil
     paths = Paths(root).ensure()
@@ -1197,10 +1199,15 @@ def retain(root, *, keep_seconds=86400, keep_failed_seconds=86400):
         limit = failed_cutoff if row['outcome'] != 'passed' else cutoff
         if finished < limit:
             try:
-                shutil.rmtree(directory)
+                try:
+                    shutil.rmtree(directory)
+                except PermissionError:
+                    take_ownership(directory)
+                    shutil.rmtree(directory)
             except OSError as exc:
-                failed[row['run_id']] = str(exc)
-                continue
+                if directory.exists():
+                    failed[row['run_id']] = str(exc)
+                    continue
             removed.append(row['run_id'])
         else:
             kept.append(row['run_id'])

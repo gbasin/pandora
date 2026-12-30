@@ -518,6 +518,16 @@ class PulledFilesOwnershipTest(unittest.TestCase):
                 runner.collect(*self.pulls(stopped), self.ARTIFACTS, tmp)
             own.assert_called_once_with(Path(tmp))
 
+    def test_one_path_pulled_part_way_takes_ownership_and_is_not_a_success(self):
+        def partial(into):
+            (into / 'web').mkdir()
+            return 1, '', 'file vanished'
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(runner, 'take_ownership') as own:
+            self.assertFalse(runner.pull(*self.pulls(partial), 'reports/web', Path(tmp)))
+            own.assert_called_once_with(Path(tmp))
+
     def test_a_pull_that_leaves_nothing_changes_no_ownership(self):
         with tempfile.TemporaryDirectory() as tmp, \
                 mock.patch.object(runner, 'take_ownership') as own:
@@ -556,23 +566,30 @@ class RetentionTest(unittest.TestCase):
             paths = runner.Paths(Path(tmp)).ensure()
             ledger = Ledger(paths.ledger)
             self.addCleanup(ledger.close)
-            for name in ('stuck', 'old'):
+            for name in ('stuck', 'roots', 'old'):
                 claim(ledger, request_id='req-' + name, run_id=name, input_id='input-' + name)
                 paths.attempt(name).mkdir(parents=True)
                 ledger.finish(name, outcome='passed', exit_code=0)
                 ledger.update(name, created=1, finished=2)
             real = shutil.rmtree
+            owned = []
 
             def rmtree(path, *args, **kwargs):
-                if Path(path).name == 'stuck':
+                if Path(path).name == 'stuck' or (Path(path).name == 'roots'
+                                                  and path not in owned):
                     raise PermissionError(13, 'Permission denied', str(path))
                 return real(path, *args, **kwargs)
 
             out = io.StringIO()
-            with mock.patch.object(shutil, 'rmtree', rmtree), contextlib.redirect_stdout(out):
+            with mock.patch.object(shutil, 'rmtree', rmtree), \
+                    mock.patch.object(runner, 'take_ownership', owned.append), \
+                    contextlib.redirect_stdout(out):
                 code = service.main(['--root', tmp, 'retain'])
             answer = json.loads(out.getvalue())
-            self.assertEqual((code, answer['ok'], answer['removed']), (1, False, ['old']))
+            self.assertEqual((code, answer['ok']), (1, False))
+            self.assertEqual(sorted(answer['removed']), ['old', 'roots'])
+            self.assertEqual(sorted(path.name for path in owned), ['roots', 'stuck'])
+            self.assertEqual(list(answer['failed']), ['stuck'])
             self.assertIn('Permission denied', answer['failed']['stuck'])
             self.assertFalse(paths.attempt('old').exists())
             self.assertTrue(paths.attempt('stuck').is_dir())
