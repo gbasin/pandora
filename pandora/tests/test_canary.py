@@ -210,6 +210,8 @@ class FakeDriver:
         if 'up -d' in script:
             return 0, 'ok\n4\n', ''
         if 'dd if=' in script:
+            if 'count=128 ' in script:
+                return 1, 'dd: error writing: Disk quota exceeded\n67108864\n', ''
             return 0, 'dd: error writing: Disk quota exceeded\n', ''
         return 0, '0\n', ''
 
@@ -220,6 +222,9 @@ class FakeDriver:
                           evidence={'reason': 'ceiling', 'events': {'oom_kill': 1}})
         return Result(exit_code=0, outcome='ok', seconds=1.0,
                       usage=Usage(memory_peak=3000 * 1048576))
+
+    def settle_qgroups(self):
+        return False
 
     def volume_bytes(self, name):
         return 4 << 30
@@ -299,6 +304,38 @@ class CanaryRun(unittest.TestCase):
             verdict = canary.run(self.root, targets=self.targets(self.missing), driver=driver)
         self.assertFalse(verdict['ok'])
         self.assertIn('file-cache thrash is killed as oom', verdict['reason'])
+
+    def test_boat_quota_uses_live_referenced_bytes_and_demands_a_partial_write(self):
+        from unittest.mock import Mock
+        driver = Mock()
+        driver.volume_bytes.return_value = (4 << 30) + 1
+        for rc, message, size, expected in (
+                (1, 'Disk quota exceeded', 64 << 20, True),
+                (0, 'Disk quota exceeded', 64 << 20, False),
+                (1, 'No space left on device', 64 << 20, False),
+                (1, 'Permission denied', 64 << 20, False),
+                (1, 'Disk quota exceeded', 0, False),
+                (1, 'Disk quota exceeded', 128 << 20, False),
+                (1, 'Disk quota exceeded', 'unknown', False)):
+            with self.subTest(rc=rc, message=message, size=size):
+                driver.sh.return_value = (rc, '%s\n%s\n' % (message, size), '')
+                ok, _ = canary.boat_quota_probe(driver, 'probe')
+                self.assertEqual(ok, expected)
+        driver.incus.assert_called_with('config', 'device', 'set', 'probe', 'root',
+                                        'size=4161MiB', timeout=60)
+        self.assertIn('count=128 ', driver.sh.call_args[0][1])
+
+    def test_boat_quota_refuses_missing_or_inconsistent_accounting(self):
+        from unittest.mock import Mock
+        driver = Mock()
+        driver.volume_bytes.return_value = 0
+        with self.assertRaisesRegex(ValueError, 'referenced bytes'):
+            canary.boat_quota_probe(driver, 'probe')
+        driver.settle_qgroups.side_effect = RuntimeError('inconsistent')
+        with self.assertRaisesRegex(RuntimeError, 'inconsistent'):
+            canary.boat_quota_probe(driver, 'probe')
+        driver.incus.assert_not_called()
+        driver.sh.assert_not_called()
 
     def test_quota_error_before_dd_summary_is_not_discarded(self):
         # GNU dd reports a refused write before the records/byte summaries.

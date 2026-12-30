@@ -266,19 +266,20 @@ def _run(paths, *, journey, surfaces, source, hog_kind, floor_gib, quota_gib, ke
             limits = Limits(memory_mib=512, ceiling_mib=1024, cpus_hint=1,
                             wall_seconds=180, disk_gib=size)
             _, instance = clone(toolchain, 'canary-quota', limits, None)
-            megabytes = (quota_gib + 1) * 1024
-            _, out, _ = driver.sh(
-                instance.name,
-                # dd prints the quota error before its final byte-count line.
-                # Keep the diagnostics or a real refusal looks like a success.
-                'dd if=/dev/zero of=/work/.pandora-quota-probe bs=1M count=%d 2>&1; '
-                'rm -f /work/.pandora-quota-probe' % megabytes,
-                check=False, timeout=600)
-            refused = any(word in out.lower() for word in
-                          ('no space', 'quota exceeded', 'disk quota'))
-            checks.add('disk quota refuses an over-limit write', refused,
-                       '%d GiB quota over a %.2f GiB golden, wrote %d MiB: %s'
-                       % (size, base, megabytes, out.strip()[:140]))
+            if timing is BOAT and quota_gib == 1:
+                refused, detail = boat_quota_probe(driver, instance.name)
+            else:
+                megabytes = (quota_gib + 1) * 1024
+                _, out, _ = driver.sh(
+                    instance.name,
+                    'dd if=/dev/zero of=/work/.pandora-quota-probe bs=1M count=%d 2>&1; '
+                    'rm -f /work/.pandora-quota-probe' % megabytes,
+                    check=False, timeout=600)
+                refused = any(word in out.lower() for word in
+                              ('no space', 'quota exceeded', 'disk quota'))
+                detail = '%d GiB quota over a %.2f GiB golden, attempted %d MiB: %s' % (
+                    size, base, megabytes, out.strip()[:140])
+            checks.add('disk quota refuses an over-limit write', refused, detail)
             checks.add(*receipt_of(driver, instance, instances))
         except Exception as error:                                   # noqa: BLE001
             checks.add('disk quota enforced', False, '%s: %s' % (type(error).__name__, error))
@@ -329,6 +330,28 @@ def _run(paths, *, journey, surfaces, source, hog_kind, floor_gib, quota_gib, ke
                         for target in targets],
             'reason': '; '.join('%s: %s' % (row['check'], row['detail'] or 'false')
                                 for row in failures) or None}
+
+
+def boat_quota_probe(driver, name):
+    """Shrink the disposable clone's quota after boot, when its size is known."""
+    driver.settle_qgroups()
+    used = driver.volume_bytes(name)
+    if used <= 0:
+        raise ValueError('Cannot size the quota probe without referenced bytes')
+    mib = 1 << 20
+    limit = (used + mib - 1) // mib + 64
+    driver.incus('config', 'device', 'set', name, 'root', 'size=%dMiB' % limit, timeout=60)
+    rc, out, _ = driver.sh(
+        name,
+        'file=/work/.pandora-quota-probe; '
+        'LC_ALL=C dd if=/dev/zero of="$file" bs=1M count=128 conv=fsync 2>&1; '
+        'rc=$?; stat -c %s "$file" || exit 2; rm -f "$file" || exit 2; exit "$rc"',
+        check=False, timeout=120)
+    diagnostic, _, written = out.strip().rpartition('\n')
+    refused = (rc == 1 and 'Disk quota exceeded' in diagnostic
+               and written.isdigit() and 0 < int(written) < 128 * mib)
+    return refused, '%d MiB quota, bytes written %s: %s' % (
+        limit, written[:32], diagnostic[:140])
 
 
 def journey_check(driver, checks, clone, instances, label, toolchain, source, spec, tag,
