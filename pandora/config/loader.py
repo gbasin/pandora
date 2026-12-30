@@ -724,10 +724,40 @@ def _verdicts(value, where):
 
 # --- whole configuration ----------------------------------------------------
 
+def _profiles(profiles, config):
+    if not isinstance(profiles, list):
+        raise ConfigError('worker_profiles must be an array of tables')
+    default = config['worker']
+    sources = {default['source_id']}
+    canary = config['canary']
+    probes = {canary[key + '_job'] for key in ('journey', 'surface') if canary[key]}
+    selected = {}
+    for index, profile in enumerate(profiles):
+        where = 'worker_profiles[%d]' % index
+        _keys(profile, where, {'jobs', 'source_id', 'install_command', 'service_images'})
+        jobs = _strs(profile['jobs'], where + '.jobs', NAME, unique=True)
+        if not jobs:
+            raise ConfigError(where + '.jobs must not be empty')
+        source = _str(profile['source_id'], where + '.source_id', NAME)
+        if source in sources:
+            raise ConfigError(where + '.source_id must be distinct')
+        sources.add(source)
+        recipe = _worker({**default, **{k: v for k, v in profile.items() if k != 'jobs'}}, where)
+        for job in jobs:
+            if config['jobs'].get(job, {}).get('where') != 'remote':
+                raise ConfigError(where + ' needs an existing remote job: ' + job)
+            if job in probes:
+                raise ConfigError('worker.canary needs the default worker for ' + job)
+            if job in selected:
+                raise ConfigError('multiple worker profiles for ' + job)
+            selected[job] = recipe
+    return selected
+
+
 def validate(value):
     """Return a normalized configuration, or raise ConfigError."""
     _keys(value, 'configuration', {'version', 'repo', 'worker', 'jobs'},
-          {'env', 'secrets', 'fallback', 'feedback', 'matching', 'verdicts'})
+          {'env', 'secrets', 'fallback', 'feedback', 'matching', 'verdicts', 'worker_profiles'})
     if type(value['version']) is not int or value['version'] != VERSION:
         raise UnknownSchema('this code reads another configuration version', key='version',
                             value=value['version'])
@@ -817,6 +847,8 @@ def validate(value):
         if job['fallback'] is None:
             job['fallback'] = config['fallback']
     _canary_jobs(config['canary'], jobs)
+    if 'worker_profiles' in value:
+        config['worker_profiles'] = _profiles(value['worker_profiles'], config)
     return config
 
 

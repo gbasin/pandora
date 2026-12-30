@@ -262,7 +262,7 @@ def build_plan(config, job, forwarded, chosen, caller_env=None, guarded=()):
         'git': job['git'],
         'where': job['where'],
         'writeback': any(output['kind'] == 'writeback' for output in outputs),
-        'worker': config['worker'],
+        'worker': config.get('worker_profiles', {}).get(job['id'], config['worker']),
     }
 
 

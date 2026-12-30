@@ -48,10 +48,21 @@ def fingerprint_of(config):
     return toolchain_of(config['worker']).fingerprint()
 
 
+def _recipes(entries):
+    for name, config in entries:
+        yield name, config
+        seen = set()
+        for recipe in config.get('worker_profiles', {}).values():
+            if recipe['source_id'] not in seen:
+                seen.add(recipe['source_id'])
+                yield name, dict(config, worker=recipe,
+                                 canary={'journey': None, 'surface': None})
+
+
 def named_fingerprints(entries):
     """{fingerprint: 'repo[,repo]'} for every enrolled `[worker]` table."""
     named = {}
-    for name, config in entries:
+    for name, config in _recipes(entries):
         fingerprint = fingerprint_of(config)
         repos = named.get(fingerprint)
         named[fingerprint] = name if not repos else ','.join(sorted({*repos.split(','), name}))
@@ -67,7 +78,7 @@ def named_families(entries):
     the engine's attempts record.
     """
     return {(config['repo']['name'], config['worker']['source_id'])
-            for _, config in entries if config['worker'].get('source_id')}
+            for _, config in _recipes(entries) if config['worker'].get('source_id')}
 
 
 def splice(argv, args_at, tail):
@@ -128,7 +139,7 @@ def canary_targets(entries, *, engine_root, source=None):
     and explains when it is missing.
     """
     targets, seen = [], {}
-    for name, config in entries:
+    for name, config in _recipes(entries):
         fingerprint = fingerprint_of(config)
         if fingerprint in seen:
             seen[fingerprint]['repos'].append(name)
