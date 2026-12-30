@@ -90,6 +90,7 @@ is the worked version of the same job written two ways.
 | `[env]` | `set`, `passthrough`, `unset`, `reject_if_set`. Only the caller's variables named in `passthrough` reach the run, under `set` and the job's `run.env`. `unset` applies to all three. A declared name that is secret-shaped or describes this Mac (`PATH`, `LANG`, `NODE_OPTIONS`) is never forwarded, and is named on stderr. `reject_if_set` is checked against the caller's whole environment, so it can refuse on those names too. |
 | `[secrets]` | `exclude_globs`: paths never frozen or shipped, added to the built-in secret names. A glob matches the repository-relative path or the file name. A tracked file whose name ends in `.example`, `.sample` or `.template` is never excluded by a glob, as the built-in `.env.*` and `.dev.vars.*` rules already keep it, so `**/.env.*` drops `.env.local` and keeps a tracked `.env.example`. An untracked one is excluded as the glob says: `secrets/*` drops an untracked `secrets/prod.template`. A tracked file that a rule excludes never reaches the worker, so the run's tree cannot equal a commit's and no verdict can match ([Signed verdicts](#signed-verdicts)). `pandora doctor` warns about each such file and names the rule that matched (`tracked excluded files`). |
 | `[worker]` | Required. Golden toolchain, with `base_image` required: `base_image`, `packages`, `node_version`, `pnpm_version`, `service_images`, `install_command`, `source_id`, `env`, `workdir`. `workdir` sets only the canary's working directory. Routed runs ignore it. `prepare_command` is an optional per-run hook described below. It does not change the golden fingerprint. The worker also folds the Incus image that `base_image` resolves to and the sha256 of each lockfile at the repository root into the fingerprint, so a new base image or a lockfile change builds a new golden on the next run ([Goldens](worker.md#goldens)). |
+| `[[worker_profiles]]` | Optional. Select a different installation and service list for named remote jobs. |
 | `[fallback]` | Optional repository-wide fallback. Acme declares none on purpose. |
 | `[verdicts]` | Optional. `publish` (`false` by default) and `remote` (`"origin"` by default): whether the daemon pushes a worker's signed verdict to that remote as a git ref. Described below. |
 | `[[jobs]]` | One entry per routed job. |
@@ -102,6 +103,26 @@ remote and armed writeback requests are refused instead.
 
 A connection lost after sending a submission has an uncertain outcome. The
 client exits 70 without replaying locally. Check `pandora ps` before retrying.
+
+### Worker profiles
+
+Upgrade clients before adding this table. Older clients reject the new key.
+Each profile inherits the base worker, including its per-run preparation.
+Set all four fields. Use a distinct source ID for each profile. Assign each
+remote job at most once. Keep journey and surface canary jobs on the default
+worker. Jobs outside the lists use the default worker.
+
+```toml
+[[worker_profiles]]
+jobs = ["typecheck"]
+source_id = "example-light"
+install_command = "pnpm install --frozen-lockfile"
+service_images = []
+```
+
+Both primary and overflow workers use the recipe in the submitted plan.
+Worker garbage collection protects each named recipe. Worker qualification
+checks each distinct environment.
 
 ### Source preparation
 
