@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.36](https://github.com/gbasin/pandora/compare/v0.3.35...v0.3.36) (2026-12-30)
+
+
+### Bug Fixes
+
+* keep cleaning up when one run folder cannot be deleted ([#321](https://github.com/gbasin/pandora/issues/321)) ([18696a5](https://github.com/gbasin/pandora/commit/18696a5b5fbb4643c9672d35d8b53c9d1dc42368))
+
 ## [0.3.35](https://github.com/gbasin/pandora/compare/v0.3.34...v0.3.35) (2026-12-29)
 
 
