@@ -163,6 +163,21 @@ def usable_source(driver, toolchain, source):
     return None, ('%s is not built and no --source was given to build it from' % name)
 
 
+def require_watchdog_signals(usage, limits):
+    """A missing pressure file otherwise looks like a healthy zero throughout the probe."""
+    if usage.memory_max != limits.ceiling_mib << 20:
+        raise ValueError('memory.max differs from the requested ceiling')
+    if usage.memory_high != int(limits.ceiling_mib * 0.9) << 20:
+        raise ValueError('memory.high differs from the requested throttle')
+    if usage.memory_current <= 0:
+        raise ValueError('memory.current missing on a running instance')
+    for key in ('high', 'max', 'oom_kill'):
+        if key not in usage.events:
+            raise ValueError('memory.events missing ' + key)
+    if not 0 <= usage.pressure.get('memory_full_avg10', -1) <= 100:
+        raise ValueError('memory.pressure full avg10 missing or invalid')
+
+
 def run(root, *, journey=None, surfaces=None, source=None, hog_kind='file',
         floor_gib=4, quota_gib=1, keep=False, journey_argv=None, surfaces_argv=None,
         driver=None, targets=None, timing=None):
@@ -293,6 +308,13 @@ def _run(paths, *, journey, surfaces, source, hog_kind, floor_gib, quota_gib, ke
                         wall_seconds=timing.hog_wall)
         try:
             _, instance = clone(toolchain, 'canary-oom', limits, None)
+            boat_watchdog = timing is BOAT and hog_kind == 'file'
+            if boat_watchdog:
+                try:
+                    require_watchdog_signals(driver.usage(instance), limits)
+                except Exception:
+                    checks.add(*receipt_of(driver, instance, instances))
+                    raise
             mark = time.monotonic()
             result = driver.execute(instance, hog(hog_kind), env={}, cwd='/work', limits=limits)
             elapsed = time.monotonic() - mark
@@ -302,6 +324,9 @@ def _run(paths, *, journey, surfaces, source, hog_kind, floor_gib, quota_gib, ke
                        else '%s memory hog is killed as oom' % hog_kind,
                        result.outcome == 'oom',
                        json.dumps(evidence)[:300])
+            if boat_watchdog:
+                checks.add('watchdog detected file-cache thrash',
+                           evidence.get('reason') == 'memory-thrash', evidence.get('reason', ''))
             checks.add('oom verdict inside %ds' % timing.oom, elapsed < timing.oom,
                        '%.1fs' % elapsed)
             checks.add('oom verdict carries evidence',

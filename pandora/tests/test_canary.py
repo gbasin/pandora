@@ -196,6 +196,13 @@ class FakeDriver:
     def clone(self, golden, tag, limits=None):
         return Instance(name=tag, run_id=tag, golden=golden.name, clone_seconds=0.1)
 
+    def usage(self, instance):
+        return Usage(memory_current=8 << 20, memory_high=460 << 20, memory_max=512 << 20,
+                     events={'high': 0, 'max': 0, 'oom_kill': 0},
+                     pressure={'memory_full_avg10': 0.0})
+
+    oom_reason = 'memory-thrash'
+
     def harden(self, instance, limits):
         pass
 
@@ -217,7 +224,7 @@ class FakeDriver:
         self.executed.append((instance.name, list(argv), dict(env or {})))
         if instance.name == 'canary-oom':
             return Result(exit_code=137, outcome='oom', seconds=1.0, usage=Usage(),
-                          evidence={'reason': 'ceiling', 'events': {'oom_kill': 1}})
+                          evidence={'reason': self.oom_reason, 'events': {'high': 15000}})
         return Result(exit_code=0, outcome='ok', seconds=1.0,
                       usage=Usage(memory_peak=3000 * 1048576))
 
@@ -281,6 +288,39 @@ class CanaryRun(unittest.TestCase):
                 self.assertEqual(driver.wall, wall)
                 self.assertEqual(verdict['ok'], not failed, names)
                 self.assertLessEqual(failed, names)
+
+    def test_boat_refuses_missing_watchdog_inputs_before_stress_and_cleans_up(self):
+        from dataclasses import replace
+        from unittest import mock
+
+        for change, detail in [
+                ({'pressure': {}}, 'memory.pressure'),
+                ({'pressure': {'memory_full_avg10': float('nan')}}, 'memory.pressure'),
+                ({'events': {'high': 0, 'max': 0}}, 'oom_kill'),
+                ({'memory_current': 0}, 'memory.current'),
+                ({'memory_high': 0}, 'memory.high'),
+                ({'memory_max': 1024 << 20}, 'memory.max')]:
+            with self.subTest(detail=detail):
+                driver = FakeDriver()
+                targets = self.targets(self.missing)
+                driver.built.add(driver.golden_name(canary.toolchain_of(targets[0]['toolchain'])))
+                driver.usage = mock.Mock(return_value=replace(driver.usage(None), **change))
+                verdict = canary.run(self.root, targets=targets, driver=driver, timing=canary.BOAT)
+                self.assertFalse(verdict['ok'])
+                self.assertTrue(any(detail in check['detail'] and not check['ok']
+                                    for check in verdict['checks']), verdict)
+                self.assertFalse(any(name == 'canary-oom' for name, *_ in driver.executed))
+                self.assertTrue(any(check['check'] == 'canary-oom destroy receipt clean'
+                                    and check['ok'] for check in verdict['checks']))
+
+    def test_kernel_oom_does_not_prove_the_boat_watchdog(self):
+        driver = FakeDriver()
+        driver.oom_reason = 'oom_kill'
+        targets = self.targets(self.missing)
+        driver.built.add(driver.golden_name(canary.toolchain_of(targets[0]['toolchain'])))
+        verdict = canary.run(self.root, targets=targets, driver=driver, timing=canary.BOAT)
+        self.assertEqual([check['check'] for check in verdict['checks'] if not check['ok']],
+                         ['watchdog detected file-cache thrash'])
 
     def test_a_boat_vm_whose_watchdog_never_fires_still_fails(self):
         from unittest import mock
