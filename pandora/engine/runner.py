@@ -648,6 +648,20 @@ def remote_cwd(relative):
     return '/work' if not relative or relative == '.' else '/work/' + relative.strip('/')
 
 
+def take_ownership(into):
+    """Make what `incus file pull` left at `into` this user's to read and delete.
+
+    The pull runs under sudo, so what lands is owned by root with the instance's
+    own modes. The engine runs as an ordinary user: it hands these files to
+    rsync, and retention deletes them. A pull that fails part way leaves files
+    too, so this runs whether or not the pull succeeded.
+    """
+    subprocess.run(['sudo', 'chown', '-R', '%d:%d' % (os.getuid(), os.getgid()), str(into)],
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+    subprocess.run(['chmod', '-R', 'u+rwX', str(into)],
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+
+
 def collect(driver, instance, outputs, into):
     """Pull every declared artifact path out of the instance.
 
@@ -657,25 +671,22 @@ def collect(driver, instance, outputs, into):
     """
     into = Path(into)
     into.mkdir(parents=True, exist_ok=True)
-    got = {}
-    for output in outputs:
-        if output['kind'] != 'artifacts':
-            continue
-        for path in output['paths']:
-            guest = '/work/' + path.lstrip('/')
-            target = into / path
-            target.parent.mkdir(parents=True, exist_ok=True)
-            code, _, err = driver.incus('file', 'pull', '-r', instance.name + guest,
-                                        str(target.parent), check=False, timeout=900)
-            got[path] = 'present' if code == 0 and target.exists() else 'missing'
-    # `incus file pull` runs under sudo, so what lands here is owned by root with
-    # the instance's own modes. The engine runs as an ordinary user and has to be
-    # able to hand these to rsync, so take ownership of what was just pulled.
-    if any(state == 'present' for state in got.values()):
-        subprocess.run(['sudo', 'chown', '-R', '%d:%d' % (os.getuid(), os.getgid()), str(into)],
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
-        subprocess.run(['chmod', '-R', 'u+rwX', str(into)],
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+    got, targets = {}, []
+    try:
+        for output in outputs:
+            if output['kind'] != 'artifacts':
+                continue
+            for path in output['paths']:
+                guest = '/work/' + path.lstrip('/')
+                target = into / path
+                target.parent.mkdir(parents=True, exist_ok=True)
+                targets.append(target)
+                code, _, err = driver.incus('file', 'pull', '-r', instance.name + guest,
+                                            str(target.parent), check=False, timeout=900)
+                got[path] = 'present' if code == 0 and target.exists() else 'missing'
+    finally:
+        if any(target.exists() for target in targets):
+            take_ownership(into)
     return got
 
 
@@ -686,13 +697,12 @@ def pull(driver, instance, relative, into):
     `collect` needs, for the same reason: `incus file pull` runs under sudo.
     """
     guest = '/work/' + relative.lstrip('/') if relative else '/work'
-    code, _, _ = driver.incus('file', 'pull', '-r', instance.name + guest, str(into),
-                              check=False, timeout=900)
-    if code == 0:
-        subprocess.run(['sudo', 'chown', '-R', '%d:%d' % (os.getuid(), os.getgid()), str(into)],
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
-        subprocess.run(['chmod', '-R', 'u+rwX', str(into)],
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+    try:
+        code, _, _ = driver.incus('file', 'pull', '-r', instance.name + guest, str(into),
+                                  check=False, timeout=900)
+    finally:
+        if Path(into).exists():
+            take_ownership(into)
     return code == 0
 
 
@@ -1163,11 +1173,17 @@ def retain(root, *, keep_seconds=86400, keep_failed_seconds=86400):
     A stub on purpose, and named as one: it deletes directories and leaves the
     ledger rows, because the rows are what `same_tree_as` and the learned
     reservations are built on and they cost bytes rather than gigabytes.
+
+    A supervisor killed while it copied artifacts leaves files owned by root, so
+    a directory that cannot be deleted gets its ownership fixed and one more
+    try. If that fails too, it goes in `failed` with its error and the rest are
+    still deleted: one bad directory must not stop the disk from being freed.
+    The command exits 1 when `failed` is not empty.
     """
     import shutil
     paths = Paths(root).ensure()
     ledger = Ledger(paths.ledger)
-    removed, kept = [], []
+    removed, kept, failed = [], [], {}
     cutoff = time.time() - keep_seconds
     failed_cutoff = time.time() - keep_failed_seconds
     rows = ledger.db.execute(
@@ -1182,13 +1198,23 @@ def retain(root, *, keep_seconds=86400, keep_failed_seconds=86400):
         finished = row['finished'] or row['created']
         limit = failed_cutoff if row['outcome'] != 'passed' else cutoff
         if finished < limit:
-            shutil.rmtree(directory)
+            try:
+                try:
+                    shutil.rmtree(directory)
+                except PermissionError:
+                    take_ownership(directory)
+                    shutil.rmtree(directory)
+            except OSError as exc:
+                if directory.exists():
+                    failed[row['run_id']] = str(exc)
+                    continue
             removed.append(row['run_id'])
         else:
             kept.append(row['run_id'])
     src_removed = gc_sources(paths, ledger)
     ledger.close()
-    return {'removed': removed, 'kept': len(kept), 'src_removed': src_removed}
+    return {'removed': removed, 'kept': len(kept), 'failed': failed,
+            'src_removed': src_removed}
 
 
 def gc_sources(paths, ledger, *, grace_seconds=3600, keep=4,

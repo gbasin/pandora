@@ -9,6 +9,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from pandora.engine import admission, runner
 from pandora.engine.ledger import Ledger
@@ -480,6 +481,62 @@ class ReconcileTest(unittest.TestCase):
         self.assertEqual(driver.destroyed, ['run-r1'])
 
 
+class PulledFilesOwnershipTest(unittest.TestCase):
+    """`incus file pull` runs under sudo, and a failed one leaves root's files."""
+
+    ARTIFACTS = [{'kind': 'artifacts', 'paths': ['reports/web']}]
+
+    def pulls(self, action):
+        class Driver:
+            def incus(self, *args, **kwargs):
+                return action(Path(args[-1]))
+
+        class Instance:
+            name = 'run-r1'
+
+        return Driver(), Instance()
+
+    def test_a_pull_that_fails_part_way_still_takes_ownership(self):
+        def partial(parent):
+            (parent / 'web').mkdir()
+            return 1, '', 'file vanished'
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(runner, 'take_ownership') as own:
+            got = runner.collect(*self.pulls(partial), self.ARTIFACTS, tmp)
+            self.assertEqual(got, {'reports/web': 'missing'})
+            own.assert_called_once_with(Path(tmp))
+
+    def test_a_pull_that_raises_still_takes_ownership(self):
+        def stopped(parent):
+            (parent / 'web').mkdir()
+            raise TimeoutError('pull timed out')
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(runner, 'take_ownership') as own:
+            with self.assertRaises(TimeoutError):
+                runner.collect(*self.pulls(stopped), self.ARTIFACTS, tmp)
+            own.assert_called_once_with(Path(tmp))
+
+    def test_one_path_pulled_part_way_takes_ownership_and_is_not_a_success(self):
+        def partial(into):
+            (into / 'web').mkdir()
+            return 1, '', 'file vanished'
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(runner, 'take_ownership') as own:
+            self.assertFalse(runner.pull(*self.pulls(partial), 'reports/web', Path(tmp)))
+            own.assert_called_once_with(Path(tmp))
+
+    def test_a_pull_that_leaves_nothing_changes_no_ownership(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(runner, 'take_ownership') as own:
+            got = runner.collect(*self.pulls(lambda parent: (1, '', 'not found')),
+                                 self.ARTIFACTS, tmp)
+            self.assertEqual(got, {'reports/web': 'missing'})
+            own.assert_not_called()
+
+
 class RetentionTest(unittest.TestCase):
     def test_old_attempts_go_and_recent_ones_stay(self):
         import time
@@ -499,6 +556,43 @@ class RetentionTest(unittest.TestCase):
             self.assertEqual(answer['removed'], ['old'])
             self.assertTrue(paths.attempt('new').is_dir())
             self.assertFalse(paths.attempt('old').is_dir())
+
+    def test_a_directory_that_cannot_be_deleted_does_not_stop_the_rest(self):
+        import contextlib
+        import io
+        import shutil
+        from pandora.engine import service
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = runner.Paths(Path(tmp)).ensure()
+            ledger = Ledger(paths.ledger)
+            self.addCleanup(ledger.close)
+            for name in ('stuck', 'roots', 'old'):
+                claim(ledger, request_id='req-' + name, run_id=name, input_id='input-' + name)
+                paths.attempt(name).mkdir(parents=True)
+                ledger.finish(name, outcome='passed', exit_code=0)
+                ledger.update(name, created=1, finished=2)
+            real = shutil.rmtree
+            owned = []
+
+            def rmtree(path, *args, **kwargs):
+                if Path(path).name == 'stuck' or (Path(path).name == 'roots'
+                                                  and path not in owned):
+                    raise PermissionError(13, 'Permission denied', str(path))
+                return real(path, *args, **kwargs)
+
+            out = io.StringIO()
+            with mock.patch.object(shutil, 'rmtree', rmtree), \
+                    mock.patch.object(runner, 'take_ownership', owned.append), \
+                    contextlib.redirect_stdout(out):
+                code = service.main(['--root', tmp, 'retain'])
+            answer = json.loads(out.getvalue())
+            self.assertEqual((code, answer['ok']), (1, False))
+            self.assertEqual(sorted(answer['removed']), ['old', 'roots'])
+            self.assertEqual(sorted(path.name for path in owned), ['roots', 'stuck'])
+            self.assertEqual(list(answer['failed']), ['stuck'])
+            self.assertIn('Permission denied', answer['failed']['stuck'])
+            self.assertFalse(paths.attempt('old').exists())
+            self.assertTrue(paths.attempt('stuck').is_dir())
 
     def test_retention_reaches_beyond_the_latest_ten_thousand_attempts(self):
         with tempfile.TemporaryDirectory() as tmp:
