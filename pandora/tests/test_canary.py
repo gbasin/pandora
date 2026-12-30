@@ -327,6 +327,54 @@ class CanaryRun(unittest.TestCase):
         self.assertEqual([check['check'] for check in verdict['checks'] if not check['ok']],
                          ['watchdog detected file-cache thrash'])
 
+    def test_compact_stress_is_scoped_to_qualified_boat_probe(self):
+        seen = []
+
+        class Recording(FakeDriver):
+            thrash_seconds = 15.0
+
+            def usage(self, instance):
+                from dataclasses import replace
+                return replace(super().usage(instance), memory_high=int(self.cap * .9) << 20,
+                               memory_max=self.cap << 20)
+
+            def harden(self, instance, limits):
+                self.cap = limits.ceiling_mib
+
+            def execute(self, instance, argv, env=None, cwd=None, limits=None):
+                if instance.name == 'canary-oom':
+                    seen.append((limits.ceiling_mib, limits.wall_seconds, self.thrash_seconds,
+                                 'seq 1 24' in argv[-1], cwd))
+                return super().execute(instance, argv, env=env, cwd=cwd, limits=limits)
+
+        driver = Recording(built=self.built().built)
+        for timing, compact in [(canary.BOAT, True), (canary.BOAT, False), (canary.WORKER, True)]:
+            verdict = canary.run(self.root, targets=self.targets(self.missing), driver=driver,
+                                 timing=timing, compact_watchdog=compact)
+            self.assertTrue(verdict['ok'], verdict['reason'])
+            self.assertEqual(driver.thrash_seconds, 15.0)
+        canary.qualify_template(driver, Golden('seed', 'id', 'probe'))
+        self.assertEqual(seen, [(192, 45, 2.0, True, '/'), (512, 300, 15.0, False, '/'),
+                                (512, 120, 15.0, False, '/'), (512, 300, 15.0, False, '/')])
+
+    def test_release_rejects_bad_signal_kernel_oom_and_dirty_cleanup(self):
+        from unittest import mock
+
+        golden = Golden('seed', 'id', 'probe')
+        for failure in ('pressure', 'kernel', 'cleanup'):
+            driver = FakeDriver()
+            driver.destroy = mock.Mock(wraps=driver.destroy)
+            if failure == 'pressure':
+                from dataclasses import replace
+                driver.usage = mock.Mock(return_value=replace(driver.usage(None), pressure={}))
+            elif failure == 'kernel':
+                driver.oom_reason = 'oom_kill'
+            else:
+                driver.destroy.side_effect = RuntimeError('dirty')
+            with self.subTest(failure=failure), self.assertRaises((RuntimeError, ValueError)):
+                canary.qualify_template(driver, golden)
+            driver.destroy.assert_called_once()
+
     def test_a_boat_vm_whose_watchdog_never_fires_still_fails(self):
         from unittest import mock
 

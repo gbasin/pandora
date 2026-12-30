@@ -27,6 +27,7 @@ Every check prints one row into the verdict: name, ok, detail, seconds. The
 verdict's `ok` is false if any of them is false, and `pandora worker provision`
 refuses to write `ready` when it is.
 """
+import copy
 import json
 import os
 import shlex
@@ -39,7 +40,7 @@ from ..engine.runner import Paths, toolchain_of
 from . import gc, goldens as golden_index
 from ..executor.incus import IncusDriver
 from ..executor.interface import DestroyIncomplete, Limits
-from ..executor.memtest import hog
+from ..executor.memtest import hog, restore_hog
 
 BUDGET_SECONDS = 240
 
@@ -178,15 +179,67 @@ def require_watchdog_signals(usage, limits):
         raise ValueError('memory.pressure full avg10 missing or invalid')
 
 
+def check_watchdog(checks, driver, golden, instances, timing, hog_kind, compact):
+    boat_watchdog = timing is BOAT and hog_kind == 'file'
+    compact = compact and boat_watchdog
+    ceiling = 192 if compact else 512
+    if compact:
+        driver = copy.copy(driver)
+        driver.thrash_seconds = 2.0
+    limits = Limits(memory_mib=ceiling, ceiling_mib=ceiling, cpus_hint=1,
+                    wall_seconds=45 if compact else timing.hog_wall)
+    instance = driver.clone(golden, 'canary-oom', limits=limits)
+    instances.append(instance)
+    try:
+        checks.add('clone canary-oom under %ds' % timing.clone,
+                   instance.clone_seconds < timing.clone,
+                   '%.2fs clone, %.2fs start' % (instance.clone_seconds, instance.start_seconds))
+        driver.harden(instance, limits)
+        if boat_watchdog:
+            require_watchdog_signals(driver.usage(instance), limits)
+        argv = restore_hog() if compact else hog(hog_kind)
+        mark = time.monotonic()
+        cwd = '/' if hog_kind == 'file' else '/work'
+        result = driver.execute(instance, argv, env={}, cwd=cwd, limits=limits)
+        elapsed = time.monotonic() - mark
+        evidence = {key: value for key, value in result.evidence.items() if key != 'samples'}
+        # The default hog is a file-cache overrun; another `--hog` says its own name.
+        checks.add('file-cache thrash is killed as oom' if hog_kind == 'file'
+                   else '%s memory hog is killed as oom' % hog_kind,
+                   result.outcome == 'oom',
+                   json.dumps(evidence)[:300])
+        if boat_watchdog:
+            checks.add('watchdog detected file-cache thrash',
+                       evidence.get('reason') == 'memory-thrash', evidence.get('reason', ''))
+        deadline = limits.wall_seconds if compact else timing.oom
+        checks.add('oom verdict inside %ds' % deadline, elapsed < deadline,
+                   '%.1fs' % elapsed)
+        checks.add('oom verdict carries evidence',
+                   bool(evidence.get('reason')) and bool(evidence.get('events')),
+                   evidence.get('reason', ''))
+    finally:
+        checks.add(*receipt_of(driver, instance, instances))
+
+
+def qualify_template(driver, golden, *, compact=False):
+    """Exercise a stopped, source-free template during a Boat release."""
+    checks = Checks()
+    check_watchdog(checks, driver, golden, [], BOAT, 'file', compact)
+    if checks.failures:
+        raise RuntimeError('Watchdog qualification failed: %s' % checks.failures)
+    return checks.seconds
+
+
 def run(root, *, journey=None, surfaces=None, source=None, hog_kind='file',
         floor_gib=4, quota_gib=1, keep=False, journey_argv=None, surfaces_argv=None,
-        driver=None, targets=None, timing=None):
+        driver=None, targets=None, timing=None, compact_watchdog=False):
     """Return the verdict dictionary. Never raises for a failed check.
 
     `targets` is the derived plan: one entry per distinct toolchain an enrolled
     repository names, each with its toolchain dictionary, its source, and the
     journey and surface checks its own jobs make possible. Without it, the
     explicit `journey` / `surfaces` toolchain files are the targets.
+    `compact_watchdog` requests the short file probe for a qualified Boat restore.
     `timing` defaults to the bounds for this machine (`timing_of`).
     """
     paths = Paths(root).ensure()
@@ -194,11 +247,12 @@ def run(root, *, journey=None, surfaces=None, source=None, hog_kind='file',
         return _run(paths, journey=journey, surfaces=surfaces, source=source,
                     hog_kind=hog_kind, floor_gib=floor_gib, quota_gib=quota_gib,
                     keep=keep, journey_argv=journey_argv, surfaces_argv=surfaces_argv,
-                    driver=driver, targets=targets, timing=timing or timing_of())
+                    driver=driver, targets=targets, timing=timing or timing_of(),
+                    compact_watchdog=compact_watchdog)
 
 
 def _run(paths, *, journey, surfaces, source, hog_kind, floor_gib, quota_gib, keep,
-         journey_argv, surfaces_argv, driver, targets, timing):
+         journey_argv, surfaces_argv, driver, targets, timing, compact_watchdog):
     driver = driver or IncusDriver(root=paths.root)
     checks = Checks()
     instances = []
@@ -206,10 +260,14 @@ def _run(paths, *, journey, surfaces, source, hog_kind, floor_gib, quota_gib, ke
         targets = legacy_targets(journey, surfaces, source, journey_argv, surfaces_argv)
     budget = timing.budget * max(1, len(targets))
 
-    def clone(toolchain, tag, limits, src):
+    def prepared(toolchain, src):
         golden = driver.prepare(toolchain, source=src, log=lambda text: None)
         checks.add('golden %s ready' % golden.name, bool(golden.name),
                    'reused' if golden.reused else 'built in %.1fs' % golden.built_seconds)
+        return golden
+
+    def clone(toolchain, tag, limits, src):
+        golden = prepared(toolchain, src)
         instance = driver.clone(golden, tag, limits=limits)
         instances.append(instance)
         checks.add('clone %s under %ds' % (tag, timing.clone),
@@ -299,42 +357,11 @@ def _run(paths, *, journey, surfaces, source, hog_kind, floor_gib, quota_gib, ke
         except Exception as error:                                   # noqa: BLE001
             checks.add('disk quota enforced', False, '%s: %s' % (type(error).__name__, error))
 
-    # --- the memory watchdog ------------------------------------------------
-    # The first proven golden, in enrollment order, as for the quota. Either
-    # golden would do: the hog writes its own working set (see `memtest`), so
-    # the verdict does not depend on what the repository put in /work.
     if proven:
-        toolchain = proven[0]
-        limits = Limits(memory_mib=512, ceiling_mib=512, cpus_hint=1,
-                        wall_seconds=timing.hog_wall)
         try:
-            _, instance = clone(toolchain, 'canary-oom', limits, None)
-            boat_watchdog = timing is BOAT and hog_kind == 'file'
-            if boat_watchdog:
-                try:
-                    require_watchdog_signals(driver.usage(instance), limits)
-                except Exception:
-                    checks.add(*receipt_of(driver, instance, instances))
-                    raise
-            mark = time.monotonic()
-            result = driver.execute(instance, hog(hog_kind), env={}, cwd='/work', limits=limits)
-            elapsed = time.monotonic() - mark
-            evidence = {key: value for key, value in result.evidence.items() if key != 'samples'}
-            # The default hog is a file-cache overrun; another `--hog` says its own name.
-            checks.add('file-cache thrash is killed as oom' if hog_kind == 'file'
-                       else '%s memory hog is killed as oom' % hog_kind,
-                       result.outcome == 'oom',
-                       json.dumps(evidence)[:300])
-            if boat_watchdog:
-                checks.add('watchdog detected file-cache thrash',
-                           evidence.get('reason') == 'memory-thrash', evidence.get('reason', ''))
-            checks.add('oom verdict inside %ds' % timing.oom, elapsed < timing.oom,
-                       '%.1fs' % elapsed)
-            checks.add('oom verdict carries evidence',
-                       bool(evidence.get('reason')) and bool(evidence.get('events')),
-                       evidence.get('reason', ''))
-            checks.add(*receipt_of(driver, instance, instances))
-        except Exception as error:                                   # noqa: BLE001
+            golden = prepared(proven[0], None)
+            check_watchdog(checks, driver, golden, instances, timing, hog_kind, compact_watchdog)
+        except Exception as error:
             checks.add('memory watchdog works', False, '%s: %s' % (type(error).__name__, error))
 
     if not keep:
