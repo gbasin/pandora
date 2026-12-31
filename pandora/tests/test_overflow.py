@@ -144,7 +144,7 @@ class OverflowRouting(unittest.TestCase):
         with self.assertRaises(ValueError):
             overflow.config(self.paths)
 
-    def early(self, verdicts, *, refuse=False):
+    def early(self, verdicts, *, refuse=False, concurrent=False):
         from pandora.engine import waitlist
         with (self.paths.root / 'overflow.toml').open('a') as out:
             out.write('early_reserve = ["demo:suite"]\n')
@@ -158,6 +158,8 @@ class OverflowRouting(unittest.TestCase):
             self.assertIsNone(self.ledger.get(run)['destination'])
             if refuse:
                 raise TimeoutError()
+            if concurrent:
+                self.ledger.update(run, destination='boat', state='admitted')
             return json.dumps(dict(version=1, reserved=True, identity=broker.identity,
                                    seconds=180)).encode()
         with patch.object(waitlist, 'admit', side_effect=verdicts), \
@@ -170,6 +172,10 @@ class OverflowRouting(unittest.TestCase):
         busy = dict(admitted=False, reason='memory')
         self.assertEqual(self.early([busy, dict(admitted=True)]),
                          ('admitted', ['reserve', 'release']))
+
+    def test_second_waiter_does_not_release_a_committed_reservation(self):
+        busy = dict(admitted=False, reason='slots')
+        self.assertEqual(self.early([busy], concurrent=True), ('admitted', ['reserve']))
 
     def test_unavailable_broker_keeps_local_queue_without_repeated_offers(self):
         busy = dict(admitted=False, reason='slots')

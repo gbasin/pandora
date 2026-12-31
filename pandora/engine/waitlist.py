@@ -267,6 +267,8 @@ def wait(root, run_id, *, python=None, poll=POLL, clock=time.time, sleep=time.sl
             with gate(paths.root):
                 row = ledger.get(run_id)
                 if row is None or row['state'] != 'queued':
+                    if row is not None and row['destination'] == 'boat':
+                        offer = None  # Another waiter committed the same packet's reservation.
                     return row['state'] if row is not None else 'stale'
                 if not row['queue_deadline'] or (row['role'] or 'single') != 'single':
                     # Not a row `submit` queued: a shard its parent is admitting,
