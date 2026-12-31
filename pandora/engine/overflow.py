@@ -11,6 +11,7 @@ import io
 import json
 import math
 import os
+import re
 import sqlite3
 import sys
 import tempfile
@@ -90,6 +91,9 @@ def config(paths):
     if (type(data.get('dispatch_seconds', DISPATCH_SECONDS)) is not int
             or not 1 <= data.get('dispatch_seconds', DISPATCH_SECONDS) <= DISPATCH_CEILING):
         raise ValueError('Invalid overflow dispatch wait')
+    delta = data.get('source_delta', [])
+    if not isinstance(delta, list) or any(job not in allowed for job in delta):
+        raise ValueError('Source delta requires explicitly allowed jobs')
     cold = data.get('cold_sizes',{})
     if (not isinstance(cold,dict) or any(key not in allowed or not isinstance(value,str) or value not in admission.CLASSES
                                       for key,value in cold.items())):
@@ -205,7 +209,27 @@ def packet_of(paths,row):
             'limits':{k:row[k] for k in ('reservation_mib','ceiling_mib','cpus_hint')}}
 
 
-def input_archive(paths, row):
+def source_base(broker, paths, row):
+    """Only the configured broker can offer an image for this exact packet."""
+    try:
+        body = verdict.canonical(packet_of(paths, row))
+        raw = broker.call(row['run_id'], 'source-base', body=body, method='POST')
+        if len(raw) <= 1024 * 1024:
+            data = json.loads(raw)
+            if (isinstance(data, dict) and data.get('version') == 1
+                    and isinstance(data.get('files'), dict) and data['files']
+                    and re.fullmatch('[a-f0-9]{64}', data.get('base', ''))):
+                return data
+    except urllib.error.HTTPError as error:
+        error.close()
+        if error.code == 412:
+            raise
+    except (OSError, ValueError, TypeError, RecursionError):
+        pass
+    return None
+
+
+def input_archive(paths, row, *, base=None):
     packet = packet_of(paths,row)
     manifest = packet['manifest']
     source = Path(row['source_path']).resolve()
@@ -217,7 +241,8 @@ def input_archive(paths, row):
     from .bundle import MEMBERS
     package = Path(__file__).resolve().parents[1]
     buffer = io.BytesIO()
-    with tarfile.open(fileobj=buffer, mode='w:gz') as tar:
+    options = {'compresslevel': 6} if base else {}
+    with tarfile.open(fileobj=buffer, mode='w:gz', **options) as tar:
         data = json.dumps(packet, sort_keys=True).encode()
         member = tarfile.TarInfo('packet.json'); member.size = len(data)
         tar.addfile(member, io.BytesIO(data))
@@ -231,6 +256,9 @@ def input_archive(paths, row):
             if (not (source / name).resolve().is_relative_to(source)
                     or PurePosixPath(name).is_absolute() or '..' in PurePosixPath(name).parts):
                 raise ValueError('Overflow source path escapes cache')
+            if (base and 'sha256' in record and 'link' not in record
+                    and base['files'].get(name) == record['sha256']):
+                continue
             tar.add(source / name, arcname='source/' + name, recursive=False)
     freeze.verify(source, manifest)
     raw = buffer.getvalue()
@@ -402,6 +430,8 @@ def supervise(root, run_id, *, broker=None, sleep=time.sleep):
         broker = broker or Broker(policy,identity)
         with closing(Ledger(paths.ledger)) as ledger:
             raw = None
+            base = None
+            delta = policy.get("source_delta", [])
             conflicted = False
             lock_logged = None
             while True:
@@ -433,15 +463,28 @@ def supervise(root, run_id, *, broker=None, sleep=time.sleep):
                             continue
                         try:
                             if raw is None:
-                                try:raw = input_archive(paths,row)
+                                if f"{row['repo']}:{row['job']}" in delta:
+                                    base = source_base(broker, paths, row)
+                                try:
+                                    raw = input_archive(paths, row, base=base)
                                 except (OSError,SnapshotError,ValueError,tarfile.TarError):
                                     durable_json(failure,{'cause':'overflow-staging-failed'})
                                     continue
-                            state = json.loads(broker.call(run_id, body=raw, method='PUT'))
+                            if base:
+                                reply = broker.call(run_id, 'delta/' + base['base'], body=raw, method='PUT')
+                            else:
+                                reply = broker.call(run_id, body=raw, method='PUT')
+                            state = json.loads(reply)
                         except (ValueError, SnapshotError, tarfile.TarError):
                             durable_json(failure,{'cause':'overflow-staging-failed'})
                             continue
                         except urllib.error.HTTPError as refused:
+                            if base and refused.code in (404, 405, 415):
+                                # Check custody again before attempting a complete upload.
+                                refused.close()
+                                delta = []
+                                raw = base = None
+                                continue
                             if refused.code not in (400,403,409,413):raise
                             refused.close()
                             durable_json(failure,{'cause':'overflow-submit-refused','status':refused.code})

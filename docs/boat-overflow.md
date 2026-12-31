@@ -33,6 +33,7 @@ enabled = false
 url = "https://compute.example.com"
 token_file = "/run/secrets/pandora_token"
 allow = ["eichler:native-unit"]
+# source_delta = ["eichler:native-unit"]
 after_seconds = 60
 max_claims = 2
 dispatch_seconds = 300
@@ -54,6 +55,20 @@ CI priority policy, HTTPS endpoint and dedicated authentication token. The token
 stays on the primary and controller; VMs receive generated per-attempt capabilities.
 The primary freezes its endpoint and policy with each destination claim. Changes
 to defaults do not redirect an existing attempt.
+
+## Optional source transfer
+
+Enable `source_delta` only for jobs in `allow`. The default is empty. The relay
+offers the immutable packet to the configured broker. A compatible image can
+supply paths and SHA-256 digests. The relay omits only matching regular file
+bytes. It still verifies the entire frozen tree before and after packing.
+The packet identity, manifest, engine and command stay unchanged. The worker
+must reconstruct and verify the full tree before it starts the command.
+
+An absent or incompatible offer keeps the full transfer. A delta upload goes
+to a separate endpoint pinned to the offered image. If the endpoint is absent
+or explicitly refuses that base before acceptance, the relay checks status
+again before sending the full archive. It never reruns an accepted attempt.
 
 ## Worker and relay contracts
 
