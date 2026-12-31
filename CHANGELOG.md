@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.3.37](https://github.com/gbasin/pandora/compare/v0.3.36...v0.3.37) (2026-12-31)
+
+
+### Features
+
+* **config:** select a worker recipe by remote job ([f21d3a1](https://github.com/gbasin/pandora/commit/f21d3a15e79753aaae7dbd53c2998823d6eea251))
+* negotiate verified source deltas for opted-in overflow jobs ([#325](https://github.com/gbasin/pandora/issues/325)) ([0516bf0](https://github.com/gbasin/pandora/commit/0516bf09c96cdea994878a7b75d28af4653783a3))
+* **worker:** qualify the full watchdog at release and isolate a smaller restore probe ([031820b](https://github.com/gbasin/pandora/commit/031820bc4f23d7d7d4d9570b7eeb99ff73fde9be))
+
 ## [0.3.36](https://github.com/gbasin/pandora/compare/v0.3.35...v0.3.36) (2026-12-30)
 
 
