@@ -144,6 +144,72 @@ class OverflowRouting(unittest.TestCase):
         with self.assertRaises(ValueError):
             overflow.config(self.paths)
 
+    def early(self, verdicts, *, refuse=False):
+        from pandora.engine import waitlist
+        with (self.paths.root / 'overflow.toml').open('a') as out:
+            out.write('early_reserve = ["demo:suite"]\n')
+        calls = []
+        def call(broker, run, action, **kwargs):
+            with (self.paths.root / 'admission.lock').open('a') as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            calls.append(action)
+            if action == 'release':
+                return b'{}'
+            self.assertIsNone(self.ledger.get(run)['destination'])
+            if refuse:
+                raise TimeoutError()
+            return json.dumps(dict(version=1, reserved=True, identity=broker.identity,
+                                   seconds=180)).encode()
+        with patch.object(waitlist, 'admit', side_effect=verdicts), \
+                patch.object(overflow.Broker, 'call', call), patch.object(runner, 'spawn', return_value=42):
+            result = waitlist.wait(self.paths.root, 'r-original', clock=lambda: 101,
+                                   sleep=lambda _: None)
+        return result, calls
+
+    def test_local_wins_during_offer_and_releases_unused_hold(self):
+        busy = dict(admitted=False, reason='memory')
+        self.assertEqual(self.early([busy, dict(admitted=True)]),
+                         ('admitted', ['reserve', 'release']))
+
+    def test_unavailable_broker_keeps_local_queue_without_repeated_offers(self):
+        busy = dict(admitted=False, reason='slots')
+        self.assertEqual(self.early([busy, busy, dict(admitted=True)], refuse=True),
+                         ('admitted', ['reserve']))
+        self.assertFalse((self.attempt / 'overflow-policy.json').exists())
+
+    def test_reserved_claim_pins_upload_across_relay_restart(self):
+        import urllib.error
+        self.assertEqual(self.early([dict(admitted=False, reason='queue')] * 2),
+                         ('boat', ['reserve']))
+        self.assertEqual(self.ledger.get('r-original')['admitted_at'], 101)
+        self.enable()
+        uploads = []
+        class Broker:
+            def call(inner, run, action='', method='GET', body=None):
+                if method == 'PUT':
+                    uploads.append(action)
+                    return self.state(result_ready=True)
+                if action == 'result':return self.blob()
+                if action == 'ack':return b'{}'
+                raise urllib.error.HTTPError('', 404, '', {}, None)
+        with patch.object(overflow.time, 'time', return_value=150):
+            result = overflow.supervise(self.paths.root, 'r-original', broker=Broker())
+        self.assertEqual(result['outcome'], 'passed')
+        self.assertEqual(uploads, ['reserved'])
+
+    def test_reservation_does_not_authorize_another_packet_or_late_claim(self):
+        with (self.paths.root / 'overflow.toml').open('a') as out:
+            out.write('early_reserve = ["demo:suite"]\n')
+        probes = []
+        row = self.ledger.get('r-original')
+        self.assertFalse(overflow.claim_if_eligible(self.paths, self.ledger, row, now=101,
+                                                    probes=probes))
+        settings, identity, body = probes[0]
+        for offer in [(settings, identity, 0), (settings, 'f'*64, float('inf'))]:
+            self.assertFalse(overflow.claim_if_eligible(self.paths, self.ledger, row, now=102,
+                                                        reservation_offer=offer))
+        self.assertTrue(self.claim())
+
     def test_disabled_default_and_age(self):
         self.assertFalse(overflow.claim_if_eligible(self.paths,self.ledger,
             self.ledger.get('r-original'),now=105))

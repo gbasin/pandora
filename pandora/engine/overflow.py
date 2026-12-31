@@ -5,6 +5,7 @@ supply an endpoint, credential, allowlist or destination. A claimed attempt is
 never returned to local admission, including when the broker is unreachable.
 """
 from contextlib import closing
+import http.client
 import fcntl
 import hashlib
 import io
@@ -91,6 +92,11 @@ def config(paths):
     if (type(data.get('dispatch_seconds', DISPATCH_SECONDS)) is not int
             or not 1 <= data.get('dispatch_seconds', DISPATCH_SECONDS) <= DISPATCH_CEILING):
         raise ValueError('Invalid overflow dispatch wait')
+    early = data.get('early_reserve', [])
+    if not isinstance(early, list) or any(job not in allowed for job in early):
+        raise ValueError('Early reservations require explicitly allowed jobs')
+    if 'reserved_upload' in data:
+        raise ValueError('Reservation state belongs to the relay')
     delta = data.get('source_delta', [])
     if not isinstance(delta, list) or any(job not in allowed for job in delta):
         raise ValueError('Source delta requires explicitly allowed jobs')
@@ -104,7 +110,7 @@ def config(paths):
     return data
 
 
-def claim_if_eligible(paths, ledger, row, *, now=None):
+def claim_if_eligible(paths, ledger, row, *, now=None, probes=None, reservation_offer=None):
     """Called only under admission gate, before local admission, with no I/O side effect."""
     settings = config(paths)
     if not settings or row['destination'] or row['state'] != 'queued' or row['cancel_requested']:
@@ -112,8 +118,15 @@ def claim_if_eligible(paths, ledger, row, *, now=None):
     now = time.time() if now is None else now() if callable(now) else now
     if sum(item['destination']=='boat' for item in ledger.live()) >= settings.get('max_claims',2):
         return False
-    if (not row['queued_at'] or now - row['queued_at'] < settings.get('after_seconds', 60)
-            or now >= (row['queue_deadline'] or 0) or (row['role'] or 'single') != 'single'):
+    family = f"{row['repo']}:{row['job']}"
+    if not row['queued_at'] or now < row['queued_at']:
+        return False
+    early = now - row['queued_at'] < settings.get('after_seconds', 60)
+    if early and (family not in settings.get('early_reserve', [])
+                  or (probes is None and reservation_offer is None)):
+        return False
+    if (now >= (row['queue_deadline'] or 0)
+            or (row['role'] or 'single') != 'single'):
         return False
     request = runner.submitted_request(paths, row['run_id']) or {}
     plan = request.get('plan') or {}
@@ -144,6 +157,17 @@ def claim_if_eligible(paths, ledger, row, *, now=None):
         reservation = ceiling
     if ceiling > 12288 or cpus > 8:
         return False
+    if early:
+        candidate = dict(row, reservation_mib=reservation, ceiling_mib=ceiling, cpus_hint=cpus)
+        body = verdict.canonical(packet_of(paths, candidate, current=True))
+        identity = hashlib.sha256(body).hexdigest()
+        if reservation_offer is None:
+            probes.append((settings, identity, body))
+            return False
+        policy, accepted, deadline = reservation_offer
+        if settings != policy or identity != accepted or time.monotonic() >= deadline:
+            return False
+        settings = dict(settings, reserved_upload=True)
     # Pin the entire operator policy with the attempt. Changes to the default
     # endpoint must not redirect an already submitted attempt after restart.
     durable_json(paths.attempt(row['run_id']) / 'overflow-policy.json', settings)
@@ -172,7 +196,7 @@ class Broker:
         self.policy = policy
         self.identity = identity
 
-    def call(self, run_id, action='', *, body=None, method='GET'):
+    def call(self, run_id, action='', *, body=None, method='GET', timeout=120, limit=MAX_ARCHIVE):
         url = self.policy['url'].rstrip('/') + '/v1/pandora/' + run_id
         if action:
             url += '/' + action
@@ -181,9 +205,9 @@ class Broker:
                      'User-Agent': 'pandora-overflow/1',
                      'Content-Type': 'application/octet-stream',
                      'X-Pandora-Identity':self.identity})
-        with urllib.request.urlopen(request, timeout=120) as response:
-            raw = response.read(MAX_ARCHIVE + 1)
-        if len(raw) > MAX_ARCHIVE:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            raw = response.read(limit + 1)
+        if len(raw) > limit:
             raise ValueError('Overflow response exceeds archive limit')
         return raw
 
@@ -192,7 +216,37 @@ PACKET_FORMAT = 'overflow-packet-format'
 CURRENT_FORMAT = b'2\n'
 
 
-def packet_of(paths,row):
+def early_offer(run_id, probe):
+    """Outside the admission gate. A reservation cannot start work."""
+    policy, identity, body = probe
+    start = time.monotonic()
+    try:
+        raw = Broker(policy, identity).call(run_id, 'reserve', method='POST', body=body,
+                                            timeout=3, limit=4096)
+        data = json.loads(raw)
+        if (isinstance(data, dict) and data.get('version') == 1
+                and data.get('identity') == identity and data.get('reserved') is True
+                and type(data.get('seconds')) is int and data['seconds'] >= 60):
+            return policy, identity, start + 10
+    except urllib.error.HTTPError as error:
+        error.close()
+    except (OSError, http.client.HTTPException, ValueError, RecursionError):
+        pass
+    return None
+
+
+def release_offer(run_id, offer):
+    policy, identity, _ = offer
+    try:
+        Broker(policy, identity).call(run_id, 'release', method='POST', body=b'',
+                                       timeout=2, limit=4096)
+    except urllib.error.HTTPError as error:
+        error.close()
+    except (OSError, http.client.HTTPException, ValueError):
+        pass  # The broker also expires abandoned reservations.
+
+
+def packet_of(paths,row, *, current=False):
     """The attempt's immutable packet, in the format pinned when it was claimed.
 
     The broker binds every call to the packet's identity, which a relay
@@ -201,7 +255,7 @@ def packet_of(paths,row):
     """
     request = runner.submitted_request(paths,row['run_id'])
     request['client'] = row['client']
-    if (paths.attempt(row['run_id']) / PACKET_FORMAT).exists():
+    if current or (paths.attempt(row['run_id']) / PACKET_FORMAT).exists():
         manifest = request.pop('manifest')
     else:
         manifest = request['manifest']
@@ -470,7 +524,10 @@ def supervise(root, run_id, *, broker=None, sleep=time.sleep):
                                 except (OSError,SnapshotError,ValueError,tarfile.TarError):
                                     durable_json(failure,{'cause':'overflow-staging-failed'})
                                     continue
-                            if base:
+                            if policy.get('reserved_upload'):
+                                action = 'reserved/' + base['base'] if base else 'reserved'
+                                reply = broker.call(run_id, action, body=raw, method='PUT')
+                            elif base:
                                 reply = broker.call(run_id, 'delta/' + base['base'], body=raw, method='PUT')
                             else:
                                 reply = broker.call(run_id, body=raw, method='PUT')
@@ -485,7 +542,9 @@ def supervise(root, run_id, *, broker=None, sleep=time.sleep):
                                 delta = []
                                 raw = base = None
                                 continue
-                            if refused.code not in (400,403,409,413):raise
+                            if refused.code not in (400,403,409,413) and not (
+                                    policy.get('reserved_upload') and refused.code in (404,405,415)):
+                                raise
                             refused.close()
                             durable_json(failure,{'cause':'overflow-submit-refused','status':refused.code})
                             continue

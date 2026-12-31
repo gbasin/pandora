@@ -260,6 +260,8 @@ def wait(root, run_id, *, python=None, poll=POLL, clock=time.time, sleep=time.sl
     # The pool's reading while the floor holds this row back, else None; and
     # when the waiter last said so in the row's log.
     capacity, said = None, None
+    from .overflow import claim_if_eligible, early_offer, release_offer
+    probes, offer = [], None
     try:
         while True:
             with gate(paths.root):
@@ -284,10 +286,11 @@ def wait(root, run_id, *, python=None, poll=POLL, clock=time.time, sleep=time.sl
                         return 'queue-timeout'
                     verdict = admit(paths, scheduler, run_id, row['repo'], row['job'],
                                     row['size_declared'] or row['size_class'])
-                    from .overflow import claim_if_eligible
                     if (not verdict['admitted'] and verdict.get('reason') in ('memory','slots','queue')
                             and not verdict.get('never')
-                            and claim_if_eligible(paths, ledger, row, now=clock)):
+                            and claim_if_eligible(paths, ledger, row, now=clock,
+                                                  probes=probes, reservation_offer=offer)):
+                        offer = None
                         pid = runner.spawn(paths.root, run_id, python=python or sys.executable)
                         ledger.update(run_id, supervisor_pid=pid)
                         return 'boat'
@@ -311,6 +314,16 @@ def wait(root, run_id, *, python=None, poll=POLL, clock=time.time, sleep=time.sl
                 # The heartbeat: a row whose waiter stops touching it leaves the
                 # queue (`scheduler.QUEUE_STALE`) instead of blocking its head.
                 ledger.update(run_id, queued_at=row['queued_at'])
+            if probes:
+                offer = early_offer(run_id, probes.pop())
+                probes = None
+                if offer:
+                    continue  # Repeat local admission and every claim check under the gate.
+            elif offer:
+                release_offer(run_id, offer)
+                offer = None
             sleep(poll)
     finally:
         ledger.close()
+        if offer:
+            release_offer(run_id, offer)

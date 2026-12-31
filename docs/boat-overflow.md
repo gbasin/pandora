@@ -58,6 +58,27 @@ to defaults do not redirect an existing attempt.
 
 ## Optional source transfer
 
+## Optional early reservations
+
+Set `early_reserve` to a list of allowed job names in the same format as
+`allow`. The default is empty. Upgrade the broker, primary and recovery
+relays before enabling it. Drain outstanding attempts before a downgrade.
+
+A waiter blocked on memory, slots or queue order may send one metadata-only
+`POST reserve` before the ordinary delay. It sends the canonical packet and
+identity outside the admission gate. A reservation cannot launch work.
+The broker must bind the hold to that identity for at least 60 seconds
+and return version 1, the same identity, `reserved = true` and the duration
+in `seconds`. A refusal or timeout leaves the job queued.
+
+The waiter retries local admission first. It rechecks the limits, packet,
+operator policy and claim count under the gate. It accepts the hold only
+within ten seconds of starting the request. An unused hold gets a best-effort
+`POST release` and must expire automatically. After an early claim, the relay
+uses only `PUT reserved` or `PUT reserved/{base}`. The broker must reject an
+expired or incompatible reservation before taking custody. A rejected upload
+fails the claimed attempt. No local replay occurs.
+
 Enable `source_delta` only for jobs in `allow`. The default is empty. The relay
 offers the immutable packet to the configured broker. A compatible image can
 supply paths and SHA-256 digests. The relay omits only matching regular file
