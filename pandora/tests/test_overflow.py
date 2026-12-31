@@ -82,6 +82,68 @@ class OverflowRouting(unittest.TestCase):
         return packed({'result.json':json.dumps(result or self.result()).encode(),
                        'log':b'actual command output\n','outputs/artifact.txt':b'evidence',**files})
 
+    def test_delta_omits_only_matching_regular_bytes_and_still_verifies_the_tree(self):
+        self.claim()
+        row = self.ledger.get('r-original')
+        base = {'files': {'hello.py': self.manifest[0]['sha256']}}
+        def names():
+            raw = overflow.input_archive(self.paths, row, base=base)
+            with tarfile.open(fileobj=io.BytesIO(raw)) as archive:
+                self.assertEqual(json.load(archive.extractfile('packet.json'))['manifest'], self.manifest)
+                return archive.getnames()
+        self.assertNotIn('source/hello.py', names())
+        base['files']['hello.py'] = '0' * 64
+        self.assertIn('source/hello.py', names())
+        base['files']['hello.py'] = self.manifest[0]['sha256']
+        (self.source / 'hello.py').write_text('different')
+        with self.assertRaises(overflow.SnapshotError):
+            names()
+
+    def test_delta_decline_rechecks_custody_before_full_upload(self):
+        import urllib.error
+        with (self.paths.root / 'overflow.toml').open('a') as out:
+            out.write('source_delta = ["demo:suite"]\n')
+        self.claim()
+        calls = []
+        class Broker:
+            def call(inner, run, action='', method='GET', body=None):
+                calls.append((method, action))
+                if action == 'source-base':
+                    self.assertEqual(json.loads(body)['manifest'], self.manifest)
+                    return json.dumps(dict(version=1, base='a' * 64,
+                        files={'hello.py':self.manifest[0]['sha256']})).encode()
+                if action == 'result':return self.blob()
+                if action == 'ack':return b'{}'
+                if method == 'GET':
+                    raise urllib.error.HTTPError('', 404, '', {}, None)
+                with tarfile.open(fileobj=io.BytesIO(body)) as tar:
+                    self.assertEqual('source/hello.py' in tar.getnames(), not action)
+                if action:
+                    raise urllib.error.HTTPError('', 415, '', {}, None)
+                return self.state(result_ready=True)
+        with patch.object(overflow.time, 'time', return_value=150):
+            result = overflow.supervise(self.paths.root,'r-original',broker=Broker())
+        self.assertEqual(result['outcome'],'passed')
+        self.assertEqual(calls[:5], [('GET',''), ('POST','source-base'),
+                                    ('PUT','delta/' + 'a' * 64), ('GET',''), ('PUT','')])
+
+    def test_offers_are_optional_and_only_for_allowed_jobs(self):
+        from unittest.mock import Mock
+        self.claim()
+        row = self.ledger.get('r-original')
+        broker = Mock()
+        broker.call.side_effect = [b'{}', b'not json', OSError(), b'{"version":1,"base":"../","files":{"a":"x"}}']
+        for _ in range(4):
+            self.assertIsNone(overflow.source_base(broker, self.paths, row))
+        import urllib.error
+        broker.call.side_effect = urllib.error.HTTPError('', 412, 'identity conflict', {}, None)
+        with self.assertRaises(urllib.error.HTTPError):
+            overflow.source_base(broker, self.paths, row)
+        with (self.paths.root / 'overflow.toml').open('a') as out:
+            out.write('source_delta = ["demo:other"]\n')
+        with self.assertRaises(ValueError):
+            overflow.config(self.paths)
+
     def test_disabled_default_and_age(self):
         self.assertFalse(overflow.claim_if_eligible(self.paths,self.ledger,
             self.ledger.get('r-original'),now=105))
